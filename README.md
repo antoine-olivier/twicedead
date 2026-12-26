@@ -1,46 +1,76 @@
 # DoubleCut
 
-**Recursive *Crash-During-Recovery* Causal DAG Fuzzer built on Virtax (`Machines`, CoW `Disks`, Private `Networks`, and sub-100ms Warm-RAM `Points`).**
+**Recursive crash-during-recovery fuzzer built natively on Virtax.**
 
-Built for the **Virtax Holiday Hackathon (2026–2027)**.
+DoubleCut tests what happens when power fails a second time right in the middle of database and filesystem recovery.
 
-## The Engineering Problem
+Built for the **Virtax Holiday Hackathon**, DoubleCut uses all four Virtax primitives to run dozens of real Linux kernel crash-recovery tests in under a minute.
 
-Single power-cut tests lie: a database/filesystem can pass **100 %** of Gen-1 power cuts (`Recover(Crash₁(D))` returns `integrity=ok` and `25/25` rows) while still rewriting journal/superblock sectors during recovery. What happens if power fails **a second time right in the middle of recovery (`Crash₂(Recover(Crash₁(D)))`)**?
+---
 
-- **Impossible in Docker**: mounting corrupted ext4/WAL block devices risks panicking the shared host kernel.
-- **Impractical on cold QEMU**: exploring `N × M` recursive crash states across real guest kernels takes hours of cold reboots.
-- **Native on Virtax**: sub-100ms CoW-RAM `Point` clones + sub-50ms hot-plugged CoW `Disks` turn recursive real-kernel crash-during-recovery fuzzing into a **30-second** command.
+## Why DoubleCut exists
 
-## Architecture (All 4 Virtax Primitives)
+Single power-cut tests can hide dangerous durability bugs. A database can survive the first crash while still rewriting journal and metadata blocks during recovery.
 
-1. **`Points` (`vx machine capture` + `--point`)**: Boot one `python:3.12-slim-bookworm` Linux `6.18.66` KVM guest, capture warm-RAM `Point P0` (`490.4 ms`), and fan out parallel clones averaging **`97.1 ms`** per real-kernel VM (min `50.7 ms`).
-2. **`Networks` (`vx network create` + `vx machine plug net`)**: Run an isolated out-of-band **Witness Machine `O`** (`witness.py`) on a private Virtax eBPF network — physically outside every database disk's blast radius — recording every ACKed SQLite WAL transaction and verifying exact durability invariants.
-3. **`Disks` (`vx disk copy` + `vx machine plug block` / `unplug`)**: Snapshot base/post-workload ext4 VirtIO disks (`D_snap_0` vs `D_snap_1`), extract exact 512-byte modified sector sets (`242` sectors for 25 SQLite WAL commits), and hot-plug isolated CoW forks into every parallel recovery clone (`41.4 ms` avg for net + 3 block devices).
-4. **Gen-1 -> Gen-2 Causal DAG + Parallel `ddmin` Bisection**:
-   - **Gen-1**: Injects hardware-realistic power cuts (`prefix`, `reverse`, `drop_head`, `stride`, 512B torn writes), runs real Linux `6.18.66` `mount -t ext4` + `sqlite3 PRAGMA integrity_check` + `PRAGMA wal_checkpoint(TRUNCATE)` + Witness `O` check, and captures **recovery's own write set `S_1,i`** (`26` sectors).
-   - **Gen-2 (*Crash-During-Recovery*)**: Takes `AMBER` Gen-1 survivors (passed Gen-1 100 %!) and cuts power **mid-recovery**, asserting the fixed-point idempotence oracle `Recover(Crash₂(Recover(Crash₁(D)))) == Recover(Crash₁(D))`.
-   - **`ddmin` Delta-Debugging**: Automatically shrinks any `RED` Gen-2 failure down to the **exact minimal offending 512-byte sector(s)**.
+Testing a second power cut during recovery is hard with classic tools:
 
-## Measured Live Results (Virtax `0.1.21` on GCP Nested-KVM `Linux 7.0.0`)
+- **Containers fail**: Mounting corrupted ext4 block devices inside containers risks panicking the shared host kernel.
+- **Cold virtualization stalls**: Running recursive crash trees with full guest reboots takes hours.
+- **Virtax unlocks it**: Sub-100 millisecond memory clones and hot-plugged copy-on-write disks make real-kernel double-crash testing fast.
 
-From `runs/virtax-v5c-dag.json` (run `1798295643`):
-- **Warm-RAM `Point P0` capture**: `490.4 ms`
-- **22 real Linux `6.18.66` KVM clones (10 Gen-1 + 12 Gen-2)**: **`27.78 s`** total
-  - Average `Point` clone: **`97.1 ms`** (min **`50.7 ms`**)
-  - Average CoW `Disk` + `Network` hot-plug: **`41.4 ms`**
-- **Caught Real Gen-2 Failure**:
-  - `Gen-1 #01 [AMBER]` (`prefix 0.50`): **PASSED 100 %** (`25/25` rows, `integrity=ok`, `witness_ok=True`), rewrote `26` sectors during recovery.
-  - `Gen-2 #05 (<- G1 #01) [RED]` (`stride 0.50 + tear`): **BRICKED ext4 (`MOUNT_FAILED`, `0/25` rows, `idempotent=False`)**.
-- **Automatic `ddmin` Root-Cause Isolation**:
-  - Shrunk `13` recovery sectors -> **`1` minimal offending sector: `[sector 2]` (byte offset `1024` = `0x400`, the ext4 Primary Superblock!)** in **`3` warm-RAM probes (`2.96 s`)**.
+---
 
-## Quick Start (On Any Virtax Linux >= 6.17 KVM Host)
+## How it works
+
+```mermaid
+flowchart LR
+  Writer["Writer Machine\nLive SQLite WAL + ext4"] -->|hard vx machine stop| Snap["Dirty Disk Snapshots\nD_snap_0 vs D_snap_1"]
+  Writer -->|tx ACKs over private Network| Witness["Witness Machine O\nIsolated Ground Truth"]
+  P0["Warm-RAM Point P0\n490 ms capture"] -->|97 ms clones| Gen1["Gen-1 Crash Fanout\n10 real-kernel VMs"]
+  Snap -->|CoW disk hot-plug| Gen1
+  Gen1 -->|recovery write diff S1| Gen2["Gen-2 Crash-During-Recovery\n12 real-kernel VMs"]
+  Gen2 -->|verify idempotence| Witness
+  Gen2 -->|RED branch| Ddmin["Sequential ddmin\nMinimal atomic 512B sectors"]
+```
+
+### All four Virtax primitives in action
+
+1. **Machines**: Runs unmodified Linux guests and triggers real hardware power cuts via `vx machine stop` while SQLite write-ahead logging and ext4 stay mounted and dirty.
+2. **Points**: Captures warm guest memory once into `Point P0` via `vx machine capture`, then clones isolated worker machines in ~97 milliseconds each.
+3. **Disks**: Snapshots block devices via `vx disk copy` and hot-plugs copy-on-write forks into running clones via `vx machine plug`, modeling realistic 4 KiB to 512-byte atomic sector tears.
+4. **Networks**: Isolates **Witness Machine O** on a private Virtax network outside every worker disk blast radius to verify exact committed transaction durability.
+
+---
+
+## Repository map
+
+| File | Role |
+|---|---|
+| `orchestrator.py` | End-to-end Virtax coordinator: Gen-0 dirty stop, Gen-1 fanout, Gen-2 recursive crashes, and sequential `ddmin` |
+| `guest_ops.py` | Guest ext4 + SQLite workload, full-device 512-byte diffing, 4 KiB block tears, and recovery checks |
+| `witness.py` | Thread-safe isolated Witness server verifying committed transactions over the private Virtax network |
+| `cleanup_virtax.py` | Safe cleanup helper removing only `v5c-*` resources on the target cluster |
+
+---
+
+## Measured performance on Virtax 0.1.21
+
+Measured on a single-node Virtax 0.1.21 cluster running Linux 6.18.66 guests:
+
+- **Warm Point P0 capture**: 490.4 milliseconds.
+- **22 real-kernel clones**: 27.78 seconds for Gen-1 + Gen-2 combined, and 40.05 seconds total wall time including setup and bisection.
+- **Clone speed**: 97.1 milliseconds average per Point clone.
+- **Hot-plug speed**: 49.3 milliseconds average in Gen-1 and 34.8 milliseconds average in Gen-2.
+
+---
+
+## Quick start
+
+Configure `VIRTAX_API` and `VIRTAX_API_KEY` for your Virtax cluster, then run:
 
 ```bash
-# Requires Virtax 0.1.21+ cluster running and `vx` installed
-python3 orchestrator.py     # Runs Gen-0 -> Gen-1 -> Gen-2 -> ddmin and writes /tmp/virtax-v5c-dag.json
-python3 cleanup_virtax.py   # Cleans up all v5c-* machines, points, disks, and networks
+python3 orchestrator.py --out ./doublecut-dag.json
+python3 cleanup_virtax.py
 ```
 
 ## License

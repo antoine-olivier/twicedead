@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """
 Out-of-band Witness Machine (O) running on a private Virtax Network.
-Physically isolated from the writer's and recovery workers' disks.
-Records every ACKed SQLite transaction and verifies recovery invariants.
+Physically isolated from writer and recovery worker disks.
+Thread-safe ledger of ACKed SQLite transactions for durability verification.
 """
 import json
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ACKS: dict[int, dict] = {}
+ACKS_LOCK = threading.Lock()
 
 
 class WitnessHandler(BaseHTTPRequestHandler):
@@ -24,10 +26,14 @@ class WitnessHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self._send(200, {"ok": True, "acked_count": len(ACKS)})
+            with ACKS_LOCK:
+                count = len(ACKS)
+            self._send(200, {"ok": True, "acked_count": count})
             return
         if self.path == "/truth":
-            self._send(200, {"acked_count": len(ACKS), "acks": list(ACKS.values())})
+            with ACKS_LOCK:
+                snap = list(ACKS.values())
+            self._send(200, {"acked_count": len(snap), "acks": snap})
             return
         self._send(404, {"error": "not_found"})
 
@@ -36,25 +42,30 @@ class WitnessHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
 
         if self.path == "/reset":
-            ACKS.clear()
+            with ACKS_LOCK:
+                ACKS.clear()
             self._send(200, {"ok": True})
             return
 
         if self.path == "/ack":
             tx_id = int(body["tx_id"])
-            ACKS[tx_id] = {
-                "tx_id": tx_id,
-                "payload_sha256": body["payload_sha256"],
-                "amount": int(body["amount"]),
-            }
-            self._send(200, {"ok": True, "acked_count": len(ACKS)})
+            with ACKS_LOCK:
+                ACKS[tx_id] = {
+                    "tx_id": tx_id,
+                    "payload_sha256": body["payload_sha256"],
+                    "amount": int(body["amount"]),
+                }
+                count = len(ACKS)
+            self._send(200, {"ok": True, "acked_count": count})
             return
 
         if self.path == "/verify":
             observed = {int(r["tx_id"]): r for r in body.get("rows", [])}
             missing = []
             corrupted = []
-            for tx_id, exp in ACKS.items():
+            with ACKS_LOCK:
+                expected_items = list(ACKS.items())
+            for tx_id, exp in expected_items:
                 got = observed.get(tx_id)
                 if got is None:
                     missing.append(tx_id)
@@ -68,7 +79,7 @@ class WitnessHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": ok,
-                    "expected_count": len(ACKS),
+                    "expected_count": len(expected_items),
                     "observed_count": len(observed),
                     "missing_tx_ids": missing,
                     "corrupted_tx_ids": corrupted,
