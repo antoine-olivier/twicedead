@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 VX = shutil.which("vx") or os.path.expanduser("~/.local/bin/vx")
@@ -22,11 +23,16 @@ def build_env() -> dict[str, str]:
 
 
 ENV = build_env()
+ERRORS: list[str] = []
 
 
-def vx(*args: str) -> str:
+def vx(*args: str, allow_fail: bool = False) -> tuple[int, str, str]:
     p = subprocess.run([VX, *args], env=ENV, capture_output=True, text=True, timeout=30)
-    return p.stdout.strip()
+    if p.returncode != 0 and not allow_fail:
+        msg = f"vx {' '.join(args)} failed (rc={p.returncode}): {p.stderr.strip() or p.stdout.strip()}"
+        ERRORS.append(msg)
+        print(f"ERROR: {msg}", file=sys.stderr)
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
 
 
 def items(raw: str, key: str) -> list[dict]:
@@ -40,21 +46,30 @@ def items(raw: str, key: str) -> list[dict]:
     return []
 
 
-for m in items(vx("machine", "list", "--json"), "machines"):
+_, m_raw, _ = vx("machine", "list", "--json")
+for m in items(m_raw, "machines"):
     if str(m.get("name", "")).startswith("v5c-"):
-        vx("machine", "stop", m["id"])
+        vx("machine", "stop", m["id"], allow_fail=True)
+        vx("machine", "wait", m["id"], "stopped", allow_fail=True)
         vx("machine", "remove", m["id"])
 
-for pt in items(vx("point", "list", "--json"), "points"):
+_, pt_raw, _ = vx("point", "list", "--json")
+for pt in items(pt_raw, "points"):
     if str(pt.get("name", "")).startswith("v5c-"):
         vx("point", "remove", pt["id"])
 
-for d in items(vx("disk", "list", "--json"), "disks"):
+_, d_raw, _ = vx("disk", "list", "--json")
+for d in items(d_raw, "disks"):
     if str(d.get("name", "")).startswith("v5c-"):
         vx("disk", "remove", d["id"])
 
-for n in items(vx("network", "list", "--json"), "networks"):
+_, n_raw, _ = vx("network", "list", "--json")
+for n in items(n_raw, "networks"):
     if str(n.get("name", "")).startswith("v5c-"):
         vx("network", "remove", n["id"])
+
+if ERRORS:
+    print(f"Cleanup finished with {len(ERRORS)} error(s).", file=sys.stderr)
+    sys.exit(1)
 
 print("Cleanup complete.")

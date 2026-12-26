@@ -12,6 +12,7 @@ import base64
 import concurrent.futures
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import threading
@@ -240,6 +241,8 @@ def main():
             if dev.get("kind") == "net" and dev.get("address"):
                 wit_ip = str(dev["address"]).split("/")[0]
                 break
+        if not wit_ip:
+            raise RuntimeError(f"Failed to resolve Witness Machine O IP on network {net_id}")
         witness_url = f"http://{wit_ip}:8080"
         print(f"      Witness Machine O live on {net_id} at {witness_url}", flush=True)
 
@@ -261,7 +264,7 @@ def main():
             wait_for_block_dev(writer_m, "/dev/vdb")
             wait_for_witness(writer_m, witness_url)
 
-            vx_exec(writer_m, f"python3 /usr/local/bin/guest_ops.py init_disk /dev/vdb {engine_name}")
+            vx_exec(writer_m, f"python3 /usr/local/bin/guest_ops.py init_disk /dev/vdb {shlex.quote(engine_name)}")
             vx("machine", "unplug", writer_m, "target", parse_json=False)
             d_snap_0 = disk_copy(tracker, d_base, f"v5c-{tag}-s0-{run_id}")
 
@@ -270,8 +273,8 @@ def main():
             wl_out = json.loads(
                 vx_exec(
                     writer_m,
-                    f"python3 /usr/local/bin/guest_ops.py workload_dirty /dev/vdb {witness_url} "
-                    f"{args.txs} {sync_mode} {engine_name}",
+                    f"python3 /usr/local/bin/guest_ops.py workload_dirty /dev/vdb {shlex.quote(witness_url)} "
+                    f"{int(args.txs)} {shlex.quote(sync_mode)} {shlex.quote(engine_name)}",
                 )
             )
             tracker.release_machine(writer_m)
@@ -394,16 +397,17 @@ def main():
             for r in gen1_results:
                 rec_w = r["recovery_wrote_sectors"] or 0
                 integ = r.get("engine_integrity", r.get("sqlite_integrity"))
+                clean_fs = r.get("fsck_rc", 0) == 0
                 status = (
                     "GREEN"
-                    if (r["witness_ok"] and integ == "ok" and rec_w == 0)
-                    else ("AMBER" if (r["witness_ok"] and integ == "ok") else "RED")
+                    if (r["witness_ok"] and integ == "ok" and clean_fs and rec_w == 0)
+                    else ("AMBER" if (r["witness_ok"] and integ == "ok" and clean_fs) else "RED")
                 )
                 r["status"] = status
                 print(
                     f"   Gen-1 #{r['worker_idx']:02d} [{status:5s}] {r['mode']:9s} frac={r['frac']:.2f} tear4k={str(r['tear_4k_block']):5s} "
                     f"clone={r['clone_ms']:5.1f}ms plug={r['plug_ms']:4.1f}ms rows={r['observed_rows']}/{r['expected_rows']} "
-                    f"rec_writes={rec_w} integrity={integ}",
+                    f"rec_writes={rec_w} fsck={r.get('fsck_rc', -1)} class={r.get('failure_class', '?')} integrity={integ}",
                     flush=True,
                 )
 
@@ -450,27 +454,35 @@ def main():
                     for parent_idx, parent_hash, f in futs:
                         r = f.result()
                         integ = r.get("engine_integrity", r.get("sqlite_integrity"))
+                        clean_fs = r.get("fsck_rc", 0) == 0
                         r["parent_gen1_idx"] = parent_idx
-                        r["idempotent"] = r["state_hash"] == parent_hash and r["witness_ok"] and integ == "ok"
+                        r["idempotent"] = (
+                            r["state_hash"] == parent_hash and r["witness_ok"] and integ == "ok" and clean_fs
+                        )
                         r["status"] = "GREEN" if r["idempotent"] else "RED"
                         gen2_results.append(r)
                         print(
                             f"   Gen-2 #{r['worker_idx']:02d} (<-G1#{parent_idx:02d}) [{r['status']:5s}] {r['mode']:9s} frac={r['frac']:.2f} "
                             f"clone={r['clone_ms']:5.1f}ms rows={r['observed_rows']}/{r['expected_rows']} "
-                            f"idempotent={r['idempotent']} integrity={integ}",
+                            f"idempotent={r['idempotent']} fsck={r.get('fsck_rc', -1)} class={r.get('failure_class', '?')} integrity={integ}",
                             flush=True,
                         )
             g2_sec = round(time.monotonic() - t_g2, 2)
 
             ddmin_report = None
-            first_red_g2 = next((r for r in gen2_results if r["status"] == "RED"), None)
-            if first_red_g2 is not None:
-                parent_rec = next((p for p in gen2_parents if p["worker_idx"] == first_red_g2["parent_gen1_idx"]), None)
+            red_g2 = [r for r in gen2_results if r["status"] == "RED"]
+            # Prioritize corruption/error clones so ddmin target matches the primary report witness 1-to-1
+            corrupt_g2 = [r for r in red_g2 if r.get("failure_class") in ("ENGINE_CORRUPT", "EXT4_CORRUPT")]
+            target_red_g2 = corrupt_g2[0] if corrupt_g2 else (red_g2[0] if red_g2 else None)
+            if target_red_g2 is not None:
+                parent_rec = next((p for p in gen2_parents if p["worker_idx"] == target_red_g2["parent_gen1_idx"]), None)
                 if parent_rec is not None:
                     t_dd = time.monotonic()
-                    cur_set = list(first_red_g2.get("applied_sector_list", []))
+                    cur_set = list(target_red_g2.get("applied_sector_list", []))
                     initial_len = len(cur_set)
                     dd_steps = 0
+                    max_probes = 16
+                    truncated = False
 
                     def test_subset(sub: list[int]) -> bool:
                         nonlocal dd_steps
@@ -492,7 +504,7 @@ def main():
                             vx_exec(
                                 mid,
                                 f"python3 /usr/local/bin/guest_ops.py probe_subset /dev/vdb /dev/vdc /tmp/sub.json "
-                                f"{witness_url} {parent_rec['state_hash']} {engine_name}",
+                                f"{shlex.quote(witness_url)} {shlex.quote(parent_rec['state_hash'])} {shlex.quote(engine_name)}",
                             )
                         )
                         tracker.release_machine(mid)
@@ -502,34 +514,65 @@ def main():
                         return bool(out["failed"])
 
                     n = 2
-                    while len(cur_set) >= 2 and dd_steps < 12:
+                    while len(cur_set) >= 2:
+                        if dd_steps >= max_probes:
+                            truncated = True
+                            break
                         chunk_sz = max(1, len(cur_set) // n)
+                        parts = [cur_set[i : i + chunk_sz] for i in range(0, len(cur_set), chunk_sz)]
                         reduced = False
-                        for start in range(0, len(cur_set), chunk_sz):
-                            part = cur_set[start : start + chunk_sz]
+                        # 1. Test subsets
+                        for part in parts:
+                            if dd_steps >= max_probes:
+                                truncated = True
+                                break
                             if part and len(part) < len(cur_set) and test_subset(part):
                                 cur_set = part
                                 n = 2
                                 reduced = True
                                 break
+                        if truncated or reduced:
+                            continue
+                        # 2. Test complements (full Zeller ddmin)
+                        if len(parts) > 2:
+                            for idx_p, part in enumerate(parts):
+                                if dd_steps >= max_probes:
+                                    truncated = True
+                                    break
+                                comp = [s for j, p2 in enumerate(parts) if j != idx_p for s in p2]
+                                if comp and len(comp) < len(cur_set) and test_subset(comp):
+                                    cur_set = comp
+                                    n = max(n - 1, 2)
+                                    reduced = True
+                                    break
+                        if truncated:
+                            break
                         if not reduced:
                             if n >= len(cur_set):
                                 break
                             n = min(len(cur_set), n * 2)
 
                     ddmin_report = {
-                        "target_gen2_idx": first_red_g2["worker_idx"],
-                        "parent_gen1_idx": first_red_g2["parent_gen1_idx"],
+                        "target_gen2_idx": target_red_g2["worker_idx"],
+                        "parent_gen1_idx": target_red_g2["parent_gen1_idx"],
+                        "target_failure_class": target_red_g2.get("failure_class", "UNKNOWN"),
+                        "target_integrity": target_red_g2.get("engine_integrity", target_red_g2.get("sqlite_integrity")),
+                        "target_fsck_rc": target_red_g2.get("fsck_rc", -1),
                         "initial_sector_count": initial_len,
                         "minimal_sector_count": len(cur_set),
                         "minimal_sectors": cur_set,
                         "minimal_byte_offsets": [s * 512 for s in cur_set],
                         "ddmin_probes": dd_steps,
+                        "max_probes": max_probes,
+                        "minimality_proven": (len(cur_set) == 1 or not truncated),
+                        "truncated": truncated,
                         "ddmin_wall_sec": round(time.monotonic() - t_dd, 2),
                     }
                     print(
-                        f"[ddmin] Shrunk {engine_name} Gen-2 #{first_red_g2['worker_idx']:02d} from {initial_len} -> "
-                        f"{len(cur_set)} minimal atomic sector(s) {cur_set} in {dd_steps} probes ({ddmin_report['ddmin_wall_sec']}s)",
+                        f"[ddmin] Shrunk {engine_name} Gen-2 #{target_red_g2['worker_idx']:02d} "
+                        f"({ddmin_report['target_failure_class']}) from {initial_len} -> "
+                        f"{len(cur_set)} sector(s) {cur_set} in {dd_steps} probes "
+                        f"(proven={ddmin_report['minimality_proven']}, {ddmin_report['ddmin_wall_sec']}s)",
                         flush=True,
                     )
 

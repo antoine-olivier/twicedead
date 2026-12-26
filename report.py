@@ -39,9 +39,15 @@ def summarize_engine(run: dict) -> dict:
     amber_parents = [r for r in g1 if r.get("status") == "AMBER"]
     red_g2 = [r for r in g2 if r.get("status") == "RED"]
     corrupt_g2 = [
-        r for r in red_g2 if (r.get("engine_integrity") or r.get("sqlite_integrity") or "ok") != "ok"
+        r for r in red_g2
+        if r.get("failure_class") in ("ENGINE_CORRUPT", "EXT4_CORRUPT")
+        or (r.get("engine_integrity") or r.get("sqlite_integrity") or "ok") != "ok"
     ]
-    witness_g2 = corrupt_g2[0] if corrupt_g2 else (red_g2[0] if red_g2 else (g2[0] if g2 else None))
+    # Align witness 1-to-1 with ddmin target when ddmin ran
+    dd_target = None
+    if dd and dd.get("target_gen2_idx") is not None:
+        dd_target = next((r for r in g2 if r.get("worker_idx") == dd["target_gen2_idx"]), None)
+    witness_g2 = dd_target or (corrupt_g2[0] if corrupt_g2 else (red_g2[0] if red_g2 else (g2[0] if g2 else None)))
     parent_g1 = amber_parents[0] if amber_parents else (g1[0] if g1 else None)
 
     if not g2:
@@ -55,9 +61,9 @@ def summarize_engine(run: dict) -> dict:
         verdict_cls = "green"
 
     if witness_g2:
-        integ = witness_g2.get("engine_integrity") or witness_g2.get("sqlite_integrity") or "unknown"
+        fcls = witness_g2.get("failure_class") or (witness_g2.get("engine_integrity") or witness_g2.get("sqlite_integrity") or "unknown")
         witness_label = (
-            f"#{witness_g2['worker_idx']:02d} {integ} "
+            f"#{witness_g2['worker_idx']:02d} {fcls} "
             f"{witness_g2.get('observed_rows', 0)}/{witness_g2.get('expected_rows', 0)}"
         )
     else:
@@ -519,23 +525,25 @@ def render_html(dag: dict) -> str:
     const l1 = `${{data.guest_kernel}} · ${{data.virtax_version.split(',')[0]}} · Point P0 ${{data.p0_capture_ms}} ms · avg clone ${{run.avg_point_clone_ms}} ms`;
     const l2 = `${{run.gen0_wal_bytes_live}} B live dirty state -> ${{run.gen0_modified_sectors}} modified 512 B sectors after hard vx machine stop`;
     const l3 = p1 && p1.status === 'AMBER'
-      ? `Gen-1 #${{String(p1.worker_idx).padStart(2,'0')}} (${{g1.length}} clones, ${{g1.length - 1}} hidden) = ${{p1.observed_rows}}/${{p1.expected_rows}} rows, ${{p1.recovery_wrote_sectors}} recovery writes <span class="tag tag-amber">EXPECTED / NON-BUG</span>`
-      : `0/${{g1.length}} Gen-1 clones survived with recovery writes <span class="tag tag-amber">0 ELIGIBLE PARENT</span>`;
+      ? `Gen-1 #${{esc(String(p1.worker_idx).padStart(2,'0'))}} (${{esc(g1.length)}} clones, ${{esc(g1.length - 1)}} hidden) = ${{esc(p1.observed_rows)}}/${{esc(p1.expected_rows)}} rows, ${{esc(p1.recovery_wrote_sectors)}} recovery writes, fsck=${{esc(p1.fsck_rc ?? 0)}} <span class="tag tag-amber">EXPECTED / NON-BUG</span>`
+      : `0/${{esc(g1.length)}} Gen-1 clones survived with clean fsck and recovery writes <span class="tag tag-amber">0 ELIGIBLE PARENT</span>`;
 
     let l4;
     if (!g2.length) {{
       l4 = `Gen-2 NOT EXECUTED (0 eligible Gen-1 parent) <span class="tag tag-amber">NO GEN-2 PROOF</span>`;
     }} else if (w2 && w2.status === 'RED') {{
-      const integ = w2.engine_integrity || w2.sqlite_integrity;
-      l4 = `Gen-2 #${{String(w2.worker_idx).padStart(2,'0')}} (<- Gen-1 #${{String(w2.parent_gen1_idx).padStart(2,'0')}}, ${{s.red_g2_count}}/${{g2.length}} RED) = ${{w2.observed_rows}}/${{w2.expected_rows}} rows, <strong class="mono">${{esc(integ)}}</strong>, idempotent=False <span class="tag tag-red">IDEMPOTENCE BUG</span>`;
+      const integ = w2.engine_integrity || w2.sqlite_integrity || 'ok';
+      const fcls = w2.failure_class || integ;
+      l4 = `Gen-2 #${{esc(String(w2.worker_idx).padStart(2,'0'))}} (<- Gen-1 #${{esc(String(w2.parent_gen1_idx).padStart(2,'0'))}}, ${{esc(s.red_g2_count)}}/${{esc(g2.length)}} RED) = ${{esc(w2.observed_rows)}}/${{esc(w2.expected_rows)}} rows, <strong class="mono">${{esc(fcls)}}</strong> (integrity=${{esc(integ)}}, fsck=${{esc(w2.fsck_rc ?? -1)}}), idempotent=False <span class="tag tag-red">IDEMPOTENCE FAILURE</span>`;
     }} else {{
-      l4 = `All ${{g2.length}} Gen-2 clones passed idempotence check <span class="tag tag-green">CONFORMANT</span>`;
+      l4 = `All ${{esc(g2.length)}} Gen-2 clones passed idempotence check <span class="tag tag-green">CONFORMANT</span>`;
     }}
 
     let l5;
     if (dd && dd.minimal_sectors && dd.minimal_sectors.length) {{
-      const offs = (dd.minimal_byte_offsets || dd.minimal_sectors.map(x => x * 512)).map(o => `0x${{o.toString(16).toUpperCase()}} (${{o}} B)`).join(', ');
-      l5 = `Shrunk Gen-2 #${{String(dd.target_gen2_idx).padStart(2,'0')}} from <strong>${{dd.initial_sector_count}} -> ${{dd.minimal_sector_count}}</strong> minimal atomic 512 B sector(s): <strong class="mono">[${{dd.minimal_sectors.join(', ')}}]</strong> @ <span class="mono">${{offs}}</span> in ${{dd.ddmin_probes}} probes (${{dd.ddmin_wall_sec}} s)`;
+      const offs = (dd.minimal_byte_offsets || dd.minimal_sectors.map(x => Number(x) * 512)).map(o => `0x${{Number(o).toString(16).toUpperCase()}} (${{Number(o)}} B)`).join(', ');
+      const provenTxt = dd.minimality_proven === false ? 'truncated' : 'proven';
+      l5 = `Shrunk Gen-2 #${{esc(String(dd.target_gen2_idx).padStart(2,'0'))}} from <strong>${{esc(dd.initial_sector_count)}} -> ${{esc(dd.minimal_sector_count)}}</strong> atomic 512 B sector(s): <strong class="mono">[${{esc(dd.minimal_sectors.join(', '))}}]</strong> @ <span class="mono">${{esc(offs)}}</span> in ${{esc(dd.ddmin_probes)}} probes (${{esc(provenTxt)}}, ${{esc(dd.ddmin_wall_sec)}} s)`;
     }} else {{
       l5 = `ddmin NOT EXECUTED or no minimal failing subset isolated`;
     }}
@@ -552,14 +560,15 @@ def render_html(dag: dict) -> str:
     document.getElementById('summary-ddmin').textContent =
       `Inspect ddmin trace — ${{s.engine}} (${{s.sector_label}})`;
     if (dd) {{
-      const offs = (dd.minimal_byte_offsets || []).map(o => `0x${{o.toString(16).toUpperCase()}} (${{o}} B)`).join(', ');
+      const offs = (dd.minimal_byte_offsets || []).map(o => `0x${{Number(o).toString(16).toUpperCase()}} (${{Number(o)}} B)`).join(', ');
       document.getElementById('ddmin-body').innerHTML = `
         <div class="ddmin-grid">
-          <div class="ddmin-cell"><span>Target Clone</span>Gen-2 #${{String(dd.target_gen2_idx).padStart(2,'0')}} (<- G1 #${{String(dd.parent_gen1_idx).padStart(2,'0')}})</div>
-          <div class="ddmin-cell"><span>Reduction</span>${{dd.initial_sector_count}} -> ${{dd.minimal_sector_count}} sector(s)</div>
-          <div class="ddmin-cell"><span>Minimal Sector(s)</span>[${{(dd.minimal_sectors || []).join(', ')}}]</div>
+          <div class="ddmin-cell"><span>Target Clone</span>Gen-2 #${{esc(String(dd.target_gen2_idx).padStart(2,'0'))}} (<- G1 #${{esc(String(dd.parent_gen1_idx).padStart(2,'0'))}})</div>
+          <div class="ddmin-cell"><span>Failure Class</span>${{esc(dd.target_failure_class || 'N/A')}} (fsck=${{esc(dd.target_fsck_rc ?? -1)}})</div>
+          <div class="ddmin-cell"><span>Reduction</span>${{esc(dd.initial_sector_count)}} -> ${{esc(dd.minimal_sector_count)}} sector(s)</div>
+          <div class="ddmin-cell"><span>Minimal Sector(s)</span>[${{esc((dd.minimal_sectors || []).join(', '))}}]</div>
           <div class="ddmin-cell"><span>Byte Offset(s)</span>${{esc(offs)}}</div>
-          <div class="ddmin-cell"><span>Probes / Wall</span>${{dd.ddmin_probes}} probes · ${{dd.ddmin_wall_sec}} s</div>
+          <div class="ddmin-cell"><span>Probes / Proven</span>${{esc(dd.ddmin_probes)}} probes · proven=${{esc(dd.minimality_proven !== false)}} · ${{esc(dd.ddmin_wall_sec)}} s</div>
         </div>`;
     }} else {{
       document.getElementById('ddmin-body').innerHTML = `<p class="mono">No ddmin bisection recorded for ${{esc(s.engine)}}.</p>`;
@@ -577,18 +586,19 @@ def render_html(dag: dict) -> str:
     document.getElementById('clones-tbody').innerHTML = rows.map(r => {{
       const cls = r.status === 'RED' ? 'red' : (r.status === 'AMBER' ? 'amber' : 'green');
       const integ = r.engine_integrity || r.sqlite_integrity || 'ok';
+      const fcls = r.failure_class || integ;
       const recW = r.recovery_wrote_sectors == null ? '—' : r.recovery_wrote_sectors;
       return `<tr>
         <td>${{esc(r._genLabel)}}</td>
         <td>${{esc(r._idLabel)}}</td>
         <td><span class="tag tag-${{cls}}">${{esc(r.status)}}</span></td>
         <td>${{esc(r.mode)}}</td>
-        <td>${{Number(r.frac).toFixed(2)}}</td>
-        <td>${{r.observed_rows}}/${{r.expected_rows}}</td>
-        <td>${{esc(integ)}}</td>
+        <td>${{esc(Number(r.frac).toFixed(2))}}</td>
+        <td>${{esc(r.observed_rows)}}/${{esc(r.expected_rows)}}</td>
+        <td>${{esc(fcls)}} (fsck=${{esc(r.fsck_rc ?? -1)}})</td>
         <td>${{esc(recW)}}</td>
-        <td>${{Number(r.clone_ms).toFixed(1)}}</td>
-        <td>${{Number(r.plug_ms).toFixed(1)}}</td>
+        <td>${{esc(Number(r.clone_ms).toFixed(1))}}</td>
+        <td>${{esc(Number(r.plug_ms).toFixed(1))}}</td>
       </tr>`;
     }}).join('') || `<tr><td colspan="10">No clones match filter ${{esc(activeFilter)}}.</td></tr>`;
 

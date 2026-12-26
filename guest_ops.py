@@ -6,6 +6,7 @@ and Witness O verification. Runs inside Virtax Linux KVM Machines.
 """
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import subprocess
@@ -139,7 +140,9 @@ def cmd_workload_dirty(dev: str, witness_url: str, num_tx: int, sync_mode: str, 
         with open(f"{KV_DIR}/.tmp_orphan.json", "w", encoding="utf-8") as f:
             f.write('{"partial": true')
             f.flush()
-        run(["sync"])
+        # Only call global sync in strict mode; buggy mode intentionally leaves dir entries unflushed!
+        if sync_mode.lower() == "strict":
+            run(["sync"])
         live_bytes = sum(
             os.path.getsize(os.path.join(KV_DIR, fn))
             for fn in os.listdir(KV_DIR)
@@ -307,17 +310,28 @@ def run_recovery_and_verify(
         run(["umount", MNT], check=False)
 
     fsck_res = run(["fsck.ext4", "-n", "-f", dev_target], check=False)
+    fsck_rc = fsck_res.returncode
     witness = http_json(f"{witness_url}/verify", method="POST", payload={"rows": rows})
     state_hash = hashlib.sha256(
-        json.dumps({"integrity": integrity, "rows": rows}, sort_keys=True).encode("utf-8")
+        json.dumps({"integrity": integrity, "fsck_rc": fsck_rc, "rows": rows}, sort_keys=True).encode("utf-8")
     ).hexdigest()[:16]
+
+    if not mount_ok or fsck_rc != 0:
+        failure_class = "EXT4_CORRUPT"
+    elif integrity != "ok":
+        failure_class = "ENGINE_CORRUPT"
+    elif not witness["ok"]:
+        failure_class = "SILENT_DATA_LOSS"
+    else:
+        failure_class = "OK"
 
     return {
         "engine": engine,
         "mount_ok": mount_ok,
-        "fsck_rc": fsck_res.returncode,
+        "fsck_rc": fsck_rc,
         "sqlite_integrity": integrity,
         "engine_integrity": integrity,
+        "failure_class": failure_class,
         "sqlite_err": engine_err,
         "witness_ok": witness["ok"],
         "missing_tx_count": len(witness["missing_tx_ids"]),
@@ -346,7 +360,13 @@ def cmd_probe_crash(
     apply_atomic_sectors(dev_target, dev_source, chosen)
 
     if capture_recovery_diff_dev:
-        total_mb = max(1, device_size_bytes(dev_target) // (1024 * 1024))
+        # First mount+umount cleanly replays ext4 journal so baseline isolates engine recovery writes
+        os.makedirs(MNT, exist_ok=True)
+        pre_mnt = run(["mount", "-t", "ext4", dev_target, MNT], check=False)
+        if pre_mnt.returncode == 0:
+            run(["sync"], check=False)
+            run(["umount", MNT], check=False)
+        total_mb = max(1, math.ceil(device_size_bytes(dev_target) / (1024 * 1024)))
         run(
             [
                 "dd",
@@ -362,7 +382,9 @@ def cmd_probe_crash(
 
     recovery_sectors: list[int] | None = None
     if capture_recovery_diff_dev:
-        recovery_sectors = diff_devices(capture_recovery_diff_dev, dev_target)
+        raw_rec_sectors = diff_devices(capture_recovery_diff_dev, dev_target)
+        # Exclude reserved ext4 boot/superblock region (< 8 KiB = sectors 0..15)
+        recovery_sectors = [s for s in raw_rec_sectors if s >= 16]
 
     out = {
         "mode": mode,
@@ -393,6 +415,7 @@ def cmd_probe_subset(
     rec = run_recovery_and_verify(dev_target, witness_url, do_checkpoint=False, engine=engine)
     idempotent = (
         rec["mount_ok"]
+        and rec["fsck_rc"] == 0
         and rec["engine_integrity"] == "ok"
         and rec["witness_ok"]
         and rec["state_hash"] == expected_state_hash
