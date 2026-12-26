@@ -57,7 +57,7 @@ def summarize_engine(run: dict) -> dict:
         verdict = "GEN-2 NOT RUN (0 PARENT)"
         verdict_cls = "amber"
     elif red_g2:
-        verdict = f"IDEMPOTENCE FAILURE ({len(red_g2)}/{len(g2)})"
+        verdict = f"RECOVERY-TEAR FAILURE ({len(red_g2)}/{len(g2)})"
         verdict_cls = "red"
     else:
         verdict = f"IDEMPOTENT ({len(g2)}/{len(g2)})"
@@ -467,7 +467,7 @@ def render_html(dag: dict) -> str:
   <section class="proof-box" aria-live="polite" id="active-proof">
     <div class="proof-head">
       <h2 id="proof-title">Active Proof</h2>
-      <span class="rule-note">Boundary: Gen-1 loss = expected (non-bug) · Gen-2 recovery failure = idempotence bug</span>
+      <span class="rule-note">Fault model: post-journal unordered 512 B sector replay · Gen-1 loss = expected · Gen-2 = recovery-tear failure</span>
     </div>
     <ol class="chain" id="proof-chain"></ol>
   </section>
@@ -539,7 +539,7 @@ def render_html(dag: dict) -> str:
     }} else if (w2 && w2.status === 'RED') {{
       const integ = w2.engine_integrity || w2.sqlite_integrity || 'ok';
       const fcls = w2.failure_class || integ;
-      l4 = `Gen-2 #${{esc(String(w2.worker_idx).padStart(2,'0'))}} (<- Gen-1 #${{esc(String(w2.parent_gen1_idx).padStart(2,'0'))}}, ${{esc(s.red_g2_count)}}/${{esc(g2.length)}} RED) = ${{esc(w2.observed_rows)}}/${{esc(w2.expected_rows)}} rows, <strong class="mono">${{esc(fcls)}}</strong> (integrity=${{esc(integ)}}, fsck=${{esc(w2.fsck_rc ?? -1)}}), idempotent=False <span class="tag tag-red">IDEMPOTENCE FAILURE</span>`;
+      l4 = `Gen-2 #${{esc(String(w2.worker_idx).padStart(2,'0'))}} (<- Gen-1 #${{esc(String(w2.parent_gen1_idx).padStart(2,'0'))}}, ${{esc(s.red_g2_count)}}/${{esc(g2.length)}} RED) = ${{esc(w2.observed_rows)}}/${{esc(w2.expected_rows)}} rows, <strong class="mono">${{esc(fcls)}}</strong> (integrity=${{esc(integ)}}, fsck=${{esc(w2.fsck_rc ?? -1)}}), idempotent=False <span class="tag tag-red">RECOVERY-TEAR FAILURE</span>`;
     }} else {{
       l4 = `All ${{esc(g2.length)}} Gen-2 clones passed idempotence check <span class="tag tag-green">CONFORMANT</span>`;
     }}

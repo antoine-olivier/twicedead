@@ -261,8 +261,12 @@ def run_recovery_and_verify(
             try:
                 conn = sqlite3.connect(DB_PATH, timeout=5.0)
                 integrity = str(conn.execute("PRAGMA integrity_check;").fetchone()[0])
-                cur = conn.execute("SELECT tx_id, amount, payload_sha256 FROM ledger ORDER BY tx_id;")
-                rows = [{"tx_id": r[0], "amount": r[1], "payload_sha256": r[2]} for r in cur.fetchall()]
+                cur = conn.execute("SELECT tx_id, amount, payload, payload_sha256 FROM ledger ORDER BY tx_id;")
+                for r in cur.fetchall():
+                    calc = hashlib.sha256(str(r[2]).encode("utf-8")).hexdigest()
+                    if calc != str(r[3]):
+                        integrity = "SQLITE_CHECKSUM_MISMATCH"
+                    rows.append({"tx_id": r[0], "amount": r[1], "payload_sha256": r[3]})
                 if do_checkpoint:
                     conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
             except Exception as e:
@@ -384,7 +388,9 @@ def cmd_probe_crash(
         pre_mnt = run(["mount", "-t", "ext4", dev_target, MNT], check=False)
         if pre_mnt.returncode == 0:
             run(["sync"], check=False)
-            run(["umount", MNT], check=False)
+            um_pre = run(["umount", MNT], check=False)
+            if um_pre.returncode != 0:
+                raise RuntimeError(f"pre-recovery umount failed (rc={um_pre.returncode}): {um_pre.stderr.strip()}")
         total_mb = max(1, math.ceil(device_size_bytes(dev_target) / (1024 * 1024)))
         run(
             [
