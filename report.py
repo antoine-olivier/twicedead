@@ -546,7 +546,11 @@ def render_html(dag: dict) -> str:
     if (dd && dd.minimal_sectors && dd.minimal_sectors.length) {{
       const offs = (dd.minimal_byte_offsets || dd.minimal_sectors.map(x => Number(x) * 512)).map(o => `0x${{Number(o).toString(16).toUpperCase()}} (${{Number(o)}} B)`).join(', ');
       const provenTxt = dd.minimality_proven === false ? 'truncated' : 'proven';
-      l5 = `Shrunk Gen-2 #${{esc(String(dd.target_gen2_idx).padStart(2,'0'))}} from <strong>${{esc(dd.initial_sector_count)}} -> ${{esc(dd.minimal_sector_count)}}</strong> atomic 512 B sector(s): <strong class="mono">[${{esc(dd.minimal_sectors.join(', '))}}]</strong> @ <span class="mono">${{esc(offs)}}</span> in ${{esc(dd.ddmin_probes)}} probes (${{esc(provenTxt)}}, ${{esc(dd.ddmin_wall_sec)}} s)`;
+      const attrMap = dd.sector_attribution || {{}};
+      const attrStr = dd.minimal_sectors.map(sec => attrMap[String(sec)]).filter(Boolean).join(' ; ');
+      const attrHtml = attrStr ? ` · <span class="mono">${{esc(attrStr)}}</span>` : '';
+      const minCls = dd.minimal_failure_class ? `, ${{esc(dd.minimal_failure_class)}} fsck=${{esc(dd.minimal_fsck_rc ?? -1)}}` : '';
+      l5 = `Shrunk Gen-2 #${{esc(String(dd.target_gen2_idx).padStart(2,'0'))}} from <strong>${{esc(dd.initial_sector_count)}} -> ${{esc(dd.minimal_sector_count)}}</strong> atomic 512 B sector(s): <strong class="mono">[${{esc(dd.minimal_sectors.join(', '))}}]</strong> @ <span class="mono">${{esc(offs)}}</span> in ${{esc(dd.ddmin_probes)}} probes (${{esc(provenTxt)}}${{minCls}}, ${{esc(dd.ddmin_wall_sec)}} s)${{attrHtml}}`;
     }} else {{
       l5 = `ddmin NOT EXECUTED or no minimal failing subset isolated`;
     }}
@@ -564,13 +568,16 @@ def render_html(dag: dict) -> str:
       `Inspect ddmin trace — ${{s.engine}} (${{s.sector_label}})`;
     if (dd) {{
       const offs = (dd.minimal_byte_offsets || []).map(o => `0x${{Number(o).toString(16).toUpperCase()}} (${{Number(o)}} B)`).join(', ');
+      const attrMap = dd.sector_attribution || {{}};
+      const attrTxt = (dd.minimal_sectors || []).map(sec => attrMap[String(sec)]).filter(Boolean).join(' ; ') || 'N/A';
       document.getElementById('ddmin-body').innerHTML = `
         <div class="ddmin-grid">
           <div class="ddmin-cell"><span>Target Clone</span>Gen-2 #${{esc(String(dd.target_gen2_idx).padStart(2,'0'))}} (<- G1 #${{esc(String(dd.parent_gen1_idx).padStart(2,'0'))}})</div>
-          <div class="ddmin-cell"><span>Failure Class</span>${{esc(dd.target_failure_class || 'N/A')}} (fsck=${{esc(dd.target_fsck_rc ?? -1)}})</div>
+          <div class="ddmin-cell"><span>Minimal Failure</span>${{esc(dd.minimal_failure_class || dd.target_failure_class || 'N/A')}} (fsck=${{esc(dd.minimal_fsck_rc ?? dd.target_fsck_rc ?? -1)}})</div>
           <div class="ddmin-cell"><span>Reduction</span>${{esc(dd.initial_sector_count)}} -> ${{esc(dd.minimal_sector_count)}} sector(s)</div>
           <div class="ddmin-cell"><span>Minimal Sector(s)</span>[${{esc((dd.minimal_sectors || []).join(', '))}}]</div>
           <div class="ddmin-cell"><span>Byte Offset(s)</span>${{esc(offs)}}</div>
+          <div class="ddmin-cell"><span>On-Disk Attribution</span>${{esc(attrTxt)}}</div>
           <div class="ddmin-cell"><span>Probes / Proven</span>${{esc(dd.ddmin_probes)}} probes · proven=${{esc(dd.minimality_proven !== false)}} · ${{esc(dd.ddmin_wall_sec)}} s</div>
         </div>`;
     }} else {{

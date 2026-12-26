@@ -160,6 +160,64 @@ def wait_for_witness(machine_id: str, witness_url: str):
     )
 
 
+def zeller_ddmin(
+    initial_set: list[int],
+    test_fn,
+    max_probes: int = 16,
+) -> tuple[list[int], int, bool, bool]:
+    """
+    Full Zeller ddmin (subsets + complements) with strict inner-loop probe cap.
+    Returns (minimal_set, probes_used, minimality_proven, truncated).
+    """
+    cur_set = list(initial_set)
+    probes = 0
+    truncated = False
+    n = 2
+
+    while len(cur_set) >= 2:
+        if probes >= max_probes:
+            truncated = True
+            break
+        chunk_sz = max(1, len(cur_set) // n)
+        parts = [cur_set[i : i + chunk_sz] for i in range(0, len(cur_set), chunk_sz)]
+        reduced = False
+        for part in parts:
+            if probes >= max_probes:
+                truncated = True
+                break
+            if part and len(part) < len(cur_set):
+                probes += 1
+                if test_fn(part):
+                    cur_set = part
+                    n = 2
+                    reduced = True
+                    break
+        if truncated or reduced:
+            continue
+        if len(parts) > 2:
+            for idx_p in range(len(parts)):
+                if probes >= max_probes:
+                    truncated = True
+                    break
+                comp = [s for j, p2 in enumerate(parts) if j != idx_p for s in p2]
+                if comp and len(comp) < len(cur_set):
+                    probes += 1
+                    if test_fn(comp):
+                        cur_set = comp
+                        n = max(n - 1, 2)
+                        reduced = True
+                        break
+        if truncated:
+            break
+        if not reduced:
+            if n >= len(cur_set):
+                break
+            n = min(len(cur_set), n * 2)
+
+    minimality_proven = (len(cur_set) == 1) or (not truncated)
+    return cur_set, probes, minimality_proven, truncated
+
+
 def main():
     parser = argparse.ArgumentParser(description="TwiceDead: Virtax Double-Power-Cut Causal DAG")
     parser.add_argument("--out", default="./twicedead-dag.json", help="Output DAG JSON path")
@@ -478,22 +536,21 @@ def main():
                 parent_rec = next((p for p in gen2_parents if p["worker_idx"] == target_red_g2["parent_gen1_idx"]), None)
                 if parent_rec is not None:
                     t_dd = time.monotonic()
-                    cur_set = list(target_red_g2.get("applied_sector_list", []))
-                    initial_len = len(cur_set)
-                    dd_steps = 0
+                    initial_set = list(target_red_g2.get("applied_sector_list", []))
+                    initial_len = len(initial_set)
+                    probe_counter = 0
                     max_probes = 16
-                    truncated = False
                     target_fclass = target_red_g2.get("failure_class", "UNKNOWN")
                     last_failing_probe: dict | None = None
 
                     def test_subset(sub: list[int]) -> bool:
-                        nonlocal dd_steps, last_failing_probe
-                        dd_steps += 1
-                        bc = disk_copy(tracker, p0_boot_disk, f"v5c-{tag}-ddb{dd_steps}-{run_id}")
-                        tc = disk_copy(tracker, parent_rec["_pre_rec_disk"], f"v5c-{tag}-ddt{dd_steps}-{run_id}")
-                        sc = disk_copy(tracker, parent_rec["_post_rec_disk"], f"v5c-{tag}-dds{dd_steps}-{run_id}")
+                        nonlocal probe_counter, last_failing_probe
+                        probe_counter += 1
+                        bc = disk_copy(tracker, p0_boot_disk, f"v5c-{tag}-ddb{probe_counter}-{run_id}")
+                        tc = disk_copy(tracker, parent_rec["_pre_rec_disk"], f"v5c-{tag}-ddt{probe_counter}-{run_id}")
+                        sc = disk_copy(tracker, parent_rec["_post_rec_disk"], f"v5c-{tag}-dds{probe_counter}-{run_id}")
                         mid = tracker.add_machine(
-                            vx("machine", "create", bc, "--point", p0_id, "--name", f"v5c-{tag}-dd{dd_steps}-{run_id}")["id"]
+                            vx("machine", "create", bc, "--point", p0_id, "--name", f"v5c-{tag}-dd{probe_counter}-{run_id}")["id"]
                         )
                         vx("machine", "wait", mid, "running", parse_json=False)
                         vx("machine", "plug", mid, "net", "eth0", net_id, parse_json=False)
@@ -520,44 +577,9 @@ def main():
                             last_failing_probe = out
                         return matched
 
-                    n = 2
-                    while len(cur_set) >= 2:
-                        if dd_steps >= max_probes:
-                            truncated = True
-                            break
-                        chunk_sz = max(1, len(cur_set) // n)
-                        parts = [cur_set[i : i + chunk_sz] for i in range(0, len(cur_set), chunk_sz)]
-                        reduced = False
-                        # 1. Test subsets
-                        for part in parts:
-                            if dd_steps >= max_probes:
-                                truncated = True
-                                break
-                            if part and len(part) < len(cur_set) and test_subset(part):
-                                cur_set = part
-                                n = 2
-                                reduced = True
-                                break
-                        if truncated or reduced:
-                            continue
-                        # 2. Test complements (full Zeller ddmin)
-                        if len(parts) > 2:
-                            for idx_p, part in enumerate(parts):
-                                if dd_steps >= max_probes:
-                                    truncated = True
-                                    break
-                                comp = [s for j, p2 in enumerate(parts) if j != idx_p for s in p2]
-                                if comp and len(comp) < len(cur_set) and test_subset(comp):
-                                    cur_set = comp
-                                    n = max(n - 1, 2)
-                                    reduced = True
-                                    break
-                        if truncated:
-                            break
-                        if not reduced:
-                            if n >= len(cur_set):
-                                break
-                            n = min(len(cur_set), n * 2)
+                    cur_set, dd_steps, minimality_proven, truncated = zeller_ddmin(
+                        initial_set, test_subset, max_probes=max_probes
+                    )
 
                     min_probe = last_failing_probe or target_red_g2
                     ddmin_report = {
@@ -570,21 +592,22 @@ def main():
                         "minimal_integrity": min_probe.get("engine_integrity", min_probe.get("sqlite_integrity")),
                         "minimal_fsck_rc": min_probe.get("fsck_rc", -1),
                         "minimal_observed_rows": min_probe.get("observed_rows", 0),
+                        "sector_attribution": min_probe.get("sector_attribution", {}),
                         "initial_sector_count": initial_len,
                         "minimal_sector_count": len(cur_set),
                         "minimal_sectors": cur_set,
                         "minimal_byte_offsets": [s * 512 for s in cur_set],
                         "ddmin_probes": dd_steps,
                         "max_probes": max_probes,
-                        "minimality_proven": (len(cur_set) == 1 or not truncated),
+                        "minimality_proven": minimality_proven,
                         "truncated": truncated,
                         "ddmin_wall_sec": round(time.monotonic() - t_dd, 2),
                     }
                     print(
                         f"[ddmin] Shrunk {engine_name} Gen-2 #{target_red_g2['worker_idx']:02d} "
-                        f"({ddmin_report['target_failure_class']}) from {initial_len} -> "
-                        f"{len(cur_set)} sector(s) {cur_set} in {dd_steps} probes "
-                        f"(proven={ddmin_report['minimality_proven']}, {ddmin_report['ddmin_wall_sec']}s)",
+                        f"({ddmin_report['minimal_failure_class']}, fsck={ddmin_report['minimal_fsck_rc']}) "
+                        f"from {initial_len} -> {len(cur_set)} sector(s) {cur_set} in {dd_steps} probes "
+                        f"(proven={minimality_proven}, attr={ddmin_report['sector_attribution']}, {ddmin_report['ddmin_wall_sec']}s)",
                         flush=True,
                     )
 
@@ -632,6 +655,9 @@ def main():
         avg_clone_ms = round(sum(w["clone_ms"] for w in all_workers) / max(1, len(all_workers)), 1)
 
         primary = engine_runs[0]
+        total_ddmin_probes = sum(
+            (er.get("ddmin_report") or {}).get("ddmin_probes", 0) for er in engine_runs
+        )
         dag = {
             "run_id": run_id,
             "engine": "TwiceDead (Virtax Double-Power-Cut Causal DAG)",
@@ -640,6 +666,7 @@ def main():
             "p0_capture_ms": p0_ms,
             "suite_mode": bool(args.suite),
             "total_real_kernel_clones": all_clones,
+            "total_ddmin_probes": total_ddmin_probes,
             "avg_point_clone_ms": avg_clone_ms,
             "total_wall_sec": total_sec,
             "engine_runs": engine_runs,

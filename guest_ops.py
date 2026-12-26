@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -256,6 +257,7 @@ def run_recovery_and_verify(
     engine_err = ""
     if mount_ok:
         if engine == "sqlite":
+            conn = None
             try:
                 conn = sqlite3.connect(DB_PATH, timeout=5.0)
                 integrity = str(conn.execute("PRAGMA integrity_check;").fetchone()[0])
@@ -263,10 +265,12 @@ def run_recovery_and_verify(
                 rows = [{"tx_id": r[0], "amount": r[1], "payload_sha256": r[2]} for r in cur.fetchall()]
                 if do_checkpoint:
                     conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-                conn.close()
             except Exception as e:
                 integrity = "SQLITE_ERROR"
                 engine_err = str(e)
+            finally:
+                if conn is not None:
+                    conn.close()
         elif engine == "posix-kv":
             try:
                 by_id: dict[int, dict] = {}
@@ -307,16 +311,22 @@ def run_recovery_and_verify(
                 integrity = "KV_CORRUPT"
                 engine_err = str(e)
         run(["sync"], check=False)
-        run(["umount", MNT], check=False)
+        umount_res = run(["umount", MNT], check=False)
+        umount_ok = umount_res.returncode == 0
+    else:
+        umount_ok = True
 
-    fsck_res = run(["fsck.ext4", "-n", "-f", dev_target], check=False)
-    fsck_rc = fsck_res.returncode
+    if mount_ok and not umount_ok:
+        fsck_rc = -2
+    else:
+        fsck_res = run(["fsck.ext4", "-n", "-f", dev_target], check=False)
+        fsck_rc = fsck_res.returncode
     witness = http_json(f"{witness_url}/verify", method="POST", payload={"rows": rows})
     state_hash = hashlib.sha256(
         json.dumps({"integrity": integrity, "fsck_rc": fsck_rc, "rows": rows}, sort_keys=True).encode("utf-8")
     ).hexdigest()[:16]
 
-    if not mount_ok or fsck_rc != 0:
+    if not mount_ok or not umount_ok or fsck_rc != 0:
         failure_class = "EXT4_CORRUPT"
     elif integrity != "ok":
         failure_class = "ENGINE_CORRUPT"
@@ -328,6 +338,7 @@ def run_recovery_and_verify(
     return {
         "engine": engine,
         "mount_ok": mount_ok,
+        "umount_ok": umount_ok,
         "fsck_rc": fsck_rc,
         "sqlite_integrity": integrity,
         "engine_integrity": integrity,
@@ -400,6 +411,48 @@ def cmd_probe_crash(
     print(json.dumps(out))
 
 
+def attribute_ext4_sector(dev: str, sector: int) -> str:
+    """Map a 512B sector on an ext4 block device to its physical ext4 structure or file path."""
+    blk = sector // SECTORS_PER_BLOCK
+    dump = run(["dumpe2fs", dev], check=False).stdout
+    cur_group = "0"
+    for line in dump.splitlines():
+        m_grp = re.match(r"^Group\s+(\d+):", line)
+        if m_grp:
+            cur_group = m_grp.group(1)
+            continue
+        for label, pat in (
+            ("Primary superblock", r"Primary superblock at (\d+)"),
+            ("Backup superblock", r"Backup superblock at (\d+)"),
+            ("Group descriptors", r"Group descriptors at (\d+)-(\d+)"),
+            ("Reserved GDT blocks", r"Reserved GDT blocks at (\d+)-(\d+)"),
+            ("Block bitmap", r"Block bitmap at (\d+)"),
+            ("Inode bitmap", r"Inode bitmap at (\d+)"),
+            ("Inode table", r"Inode table at (\d+)-(\d+)"),
+        ):
+            m = re.search(pat, line)
+            if not m:
+                continue
+            lo = int(m.group(1))
+            hi = int(m.group(2)) if m.lastindex and m.lastindex >= 2 else lo
+            if lo <= blk <= hi:
+                span = f"{lo}-{hi}" if lo != hi else str(lo)
+                return f"ext4 Group {cur_group} {label} (4KiB block {blk} in {span})"
+
+    ichk = run(["debugfs", "-R", f"icheck {blk}", dev], check=False).stdout
+    for line in ichk.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == str(blk) and parts[1].isdigit():
+            ino = parts[1]
+            nchk = run(["debugfs", "-R", f"ncheck {ino}", dev], check=False).stdout
+            for nline in nchk.splitlines():
+                nparts = nline.split(None, 1)
+                if len(nparts) == 2 and nparts[0] == ino:
+                    return f"ext4 file data: inode {ino} ({nparts[1].strip()}, 4KiB block {blk})"
+            return f"ext4 inode {ino} data/metadata (4KiB block {blk})"
+    return f"ext4 unallocated/journal block {blk} (sector {sector})"
+
+
 def cmd_probe_subset(
     dev_target: str,
     dev_source: str,
@@ -415,11 +468,16 @@ def cmd_probe_subset(
     rec = run_recovery_and_verify(dev_target, witness_url, do_checkpoint=False, engine=engine)
     idempotent = (
         rec["mount_ok"]
+        and rec["umount_ok"]
         and rec["fsck_rc"] == 0
         and rec["engine_integrity"] == "ok"
         and rec["witness_ok"]
         and rec["state_hash"] == expected_state_hash
     )
+    attribution: dict[str, str] = {}
+    if not idempotent and 1 <= len(chosen) <= 4:
+        for sec in chosen:
+            attribution[str(sec)] = attribute_ext4_sector(dev_source, sec)
     print(
         json.dumps(
             {
@@ -428,6 +486,7 @@ def cmd_probe_subset(
                 **rec,
                 "idempotent": idempotent,
                 "failed": not idempotent,
+                "sector_attribution": attribution,
             }
         )
     )

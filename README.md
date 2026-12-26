@@ -26,7 +26,7 @@ Testing a second power cut during recovery is hard with classic tools:
 flowchart LR
   Writer["Writer Machine\nLive SQLite WAL + ext4"] -->|hard vx machine stop| Snap["Dirty Disk Snapshots\nD_snap_0 vs D_snap_1"]
   Writer -->|tx ACKs over private Network| Witness["Witness Machine O\nIsolated Ground Truth"]
-  P0["Warm-RAM Point P0\n485 ms capture"] -->|64 ms avg clones| Gen1["Gen-1 Crash Fanout\n10 VMs per engine"]
+  P0["Warm-RAM Point P0\n479 ms capture"] -->|64 ms avg clones| Gen1["Gen-1 Crash Fanout\n10 VMs per engine"]
   Snap -->|CoW disk hot-plug| Gen1
   Gen1 -->|recovery write diff S1| Gen2["Gen-2 Crash-During-Recovery\n6 VMs per engine"]
   Gen2 -->|verify idempotence + fsck| Witness
@@ -50,20 +50,22 @@ flowchart LR
 | `guest_ops.py` | Guest ext4 workloads for `sqlite` WAL and `posix-kv` atomic rename with compaction, full-device 512-byte diffing, and 4 KiB block tears |
 | `witness.py` | Thread-safe isolated Witness server verifying committed transactions over the private Virtax network |
 | `report.py` | Single-file HTML incident report generator comparing engines side by side with `fsck_rc`, failure classes, and `ddmin` offsets |
-| `cleanup_virtax.py` | Safe cleanup helper removing only `v5c-*` resources on the target cluster |
+| `cleanup_virtax.py` | Safe cleanup helper removing only `v5c-*` resources with timeout guards and explicit exit codes |
+| `test_twicedead.py` | Zero-dependency `unittest` suite covering sector tearing, Zeller `ddmin` complements, report escaping, and cleanup safety |
 
 ---
 
 ## Measured performance on Virtax 0.1.21
 
-Measured live on a single-node Virtax 0.1.21 cluster running Linux 6.18.66 guests, multi-engine suite run `1798301403`:
+Measured live on a single-node Virtax 0.1.21 cluster running Linux 6.18.66 guests, multi-engine suite run `1798302457`:
 
 | Metric | Live measurement |
 |---|---|
-| Warm Point P0 capture | 484.7 ms, reused across both storage engines |
-| Multi-engine suite | 32 real-kernel clones across `sqlite` WAL and `posix-kv` atomic rename, 64.3 ms avg clone, 265.85 s total wall |
-| SQLite WAL, `NORMAL` | 1 of 10 Gen-1 survived; Gen-2 #00 hit `EXT4_CORRUPT` with `fsck=4` and `SQLITE_ERROR`, `ddmin` shrank 9 -> 1 sector `[72]` at `0x9000` in 3 probes, `proven=True` |
+| Warm Point P0 capture | 479.1 ms, reused across both storage engines |
+| Multi-engine suite | 32 DAG clones plus 7 `ddmin` probe clones across `sqlite` and `posix-kv`, 64.4 ms avg clone, 264.64 s total wall |
+| SQLite WAL, `NORMAL` | 1 of 10 Gen-1 survived; Gen-2 #00 hit `EXT4_CORRUPT` and `SQLITE_ERROR`, `ddmin` shrank 9 -> 1 sector `[72]` at `0x9000` in 3 probes, `proven=True` |
 | POSIX-KV, `buggy` rename | Gen-1 #03 hit `ENGINE_CORRUPT` with `fsck=0`; Gen-2 #00 hit `EXT4_CORRUPT` with `fsck=4`, `ddmin` shrank 16 -> 1 sector `[72]` at `0x9000` in 4 probes, `proven=True` |
+| Physical ext4 attribution | `dumpe2fs` mapped minimal sector `[72]` to `ext4 Group 0 Block bitmap`, 4 KiB block 9 |
 
 Every `GREEN` clone passed `fsck.ext4 -n -f` with exit code 0, Witness O row equality, and state-hash idempotence.
 
@@ -71,9 +73,10 @@ Every `GREEN` clone passed `fsck.ext4 -n -f` with exit code 0, Witness O row equ
 
 ## Quick start
 
-Configure `VIRTAX_API` and `VIRTAX_API_KEY` for your Virtax cluster, then run the multi-engine suite and generate the single-file HTML report:
+Configure `VIRTAX_API` and `VIRTAX_API_KEY` for your Virtax cluster, then run the unit tests, multi-engine suite, and single-file HTML report:
 
 ```bash
+python3 -m unittest discover -v
 python3 orchestrator.py --suite --out ./twicedead-suite.json
 python3 report.py ./twicedead-suite.json --out ./twicedead-report.html
 python3 cleanup_virtax.py

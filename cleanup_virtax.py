@@ -61,30 +61,37 @@ def items(rc: int, raw: str, key: str) -> list[dict]:
     return []
 
 
-m_rc, m_raw, _ = vx("machine", "list", "--json")
-for m in items(m_rc, m_raw, "machines"):
-    if str(m.get("name", "")).startswith("v5c-"):
-        vx("machine", "stop", m["id"], allow_fail=True)
-        vx("machine", "wait", m["id"], "stopped", allow_fail=True)
-        vx("machine", "remove", m["id"])
+def main() -> int:
+    ERRORS.clear()
+    m_rc, m_raw, _ = vx("machine", "list", "--json")
+    for m in items(m_rc, m_raw, "machines"):
+        if str(m.get("name", "")).startswith("v5c-"):
+            vx("machine", "stop", m["id"], allow_fail=True)
+            vx("machine", "wait", m["id"], "stopped", allow_fail=True)
+            vx("machine", "remove", m["id"])
 
-pt_rc, pt_raw, _ = vx("point", "list", "--json")
-for pt in items(pt_rc, pt_raw, "points"):
-    if str(pt.get("name", "")).startswith("v5c-"):
-        vx("point", "remove", pt["id"])
+    pt_rc, pt_raw, _ = vx("point", "list", "--json")
+    for pt in items(pt_rc, pt_raw, "points"):
+        if str(pt.get("name", "")).startswith("v5c-"):
+            vx("point", "remove", pt["id"])
 
-d_rc, d_raw, _ = vx("disk", "list", "--json")
-for d in items(d_rc, d_raw, "disks"):
-    if str(d.get("name", "")).startswith("v5c-"):
-        vx("disk", "remove", d["id"])
+    d_rc, d_raw, _ = vx("disk", "list", "--json")
+    for d in items(d_rc, d_raw, "disks"):
+        if str(d.get("name", "")).startswith("v5c-"):
+            vx("disk", "remove", d["id"])
 
-n_rc, n_raw, _ = vx("network", "list", "--json")
-for n in items(n_rc, n_raw, "networks"):
-    if str(n.get("name", "")).startswith("v5c-"):
-        vx("network", "remove", n["id"])
+    n_rc, n_raw, _ = vx("network", "list", "--json")
+    for n in items(n_rc, n_raw, "networks"):
+        if str(n.get("name", "")).startswith("v5c-"):
+            vx("network", "remove", n["id"])
 
-if ERRORS:
-    print(f"Cleanup finished with {len(ERRORS)} error(s).", file=sys.stderr)
-    sys.exit(1)
+    if ERRORS:
+        print(f"Cleanup finished with {len(ERRORS)} error(s).", file=sys.stderr)
+        return 1
 
-print("Cleanup complete.")
+    print("Cleanup complete.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
