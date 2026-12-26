@@ -140,5 +140,20 @@ class TestCleanupSafety(unittest.TestCase):
         self.assertEqual(len(cleanup_virtax.ERRORS), 2)
 
 
+class TestExt4AttributionRegex(unittest.TestCase):
+    def test_single_block_group_descriptor_and_bitmap_match(self):
+        fake_dump = (
+            "Group 0: (Blocks 0-16383)\n"
+            "  Primary superblock at 0, Group descriptors at 1\n"
+            "  Block bitmap at 9 (+9), csum 0x1234\n"
+            "  Inode table at 11-266 (+11)\n"
+        )
+        fake_cp = subprocess.CompletedProcess(args=["dumpe2fs"], returncode=0, stdout=fake_dump, stderr="")
+        with mock.patch.object(guest_ops, "run", return_value=fake_cp):
+            self.assertIn("Group descriptors", guest_ops.attribute_ext4_sector("/dev/null", 8))
+            self.assertIn("Block bitmap", guest_ops.attribute_ext4_sector("/dev/null", 72))
+            self.assertIn("Inode table", guest_ops.attribute_ext4_sector("/dev/null", 88))
+
+
 if __name__ == "__main__":
     unittest.main()

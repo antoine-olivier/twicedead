@@ -132,9 +132,11 @@ def render_html(dag: dict) -> str:
             </button>"""
         )
 
+    ddmin_probes = dag.get("total_ddmin_probes", 0)
+    probe_note = f" + {ddmin_probes} ddmin probes" if ddmin_probes else ""
     title_meta = (
         f"Run {dag.get('run_id', '')} · {dag.get('guest_kernel', 'Linux')} · "
-        f"{dag.get('total_real_kernel_clones', 0)} real-kernel clones · "
+        f"{dag.get('total_real_kernel_clones', 0)} DAG clones{probe_note} · "
         f"P0 {dag.get('p0_capture_ms', 0)} ms · avg clone {dag.get('avg_point_clone_ms', 0)} ms"
     )
 
@@ -549,7 +551,9 @@ def render_html(dag: dict) -> str:
       const attrMap = dd.sector_attribution || {{}};
       const attrStr = dd.minimal_sectors.map(sec => attrMap[String(sec)]).filter(Boolean).join(' ; ');
       const attrHtml = attrStr ? ` · <span class="mono">${{esc(attrStr)}}</span>` : '';
-      const minCls = dd.minimal_failure_class ? `, ${{esc(dd.minimal_failure_class)}} fsck=${{esc(dd.minimal_fsck_rc ?? -1)}}` : '';
+      const minCls = dd.minimal_failure_class
+        ? `, ${{esc(dd.minimal_failure_class)}} integrity=${{esc(dd.minimal_integrity ?? 'ok')}} rows=${{esc(dd.minimal_observed_rows ?? 0)}} fsck=${{esc(dd.minimal_fsck_rc ?? -1)}}`
+        : '';
       l5 = `Shrunk Gen-2 #${{esc(String(dd.target_gen2_idx).padStart(2,'0'))}} from <strong>${{esc(dd.initial_sector_count)}} -> ${{esc(dd.minimal_sector_count)}}</strong> atomic 512 B sector(s): <strong class="mono">[${{esc(dd.minimal_sectors.join(', '))}}]</strong> @ <span class="mono">${{esc(offs)}}</span> in ${{esc(dd.ddmin_probes)}} probes (${{esc(provenTxt)}}${{minCls}}, ${{esc(dd.ddmin_wall_sec)}} s)${{attrHtml}}`;
     }} else {{
       l5 = `ddmin NOT EXECUTED or no minimal failing subset isolated`;
@@ -573,7 +577,7 @@ def render_html(dag: dict) -> str:
       document.getElementById('ddmin-body').innerHTML = `
         <div class="ddmin-grid">
           <div class="ddmin-cell"><span>Target Clone</span>Gen-2 #${{esc(String(dd.target_gen2_idx).padStart(2,'0'))}} (<- G1 #${{esc(String(dd.parent_gen1_idx).padStart(2,'0'))}})</div>
-          <div class="ddmin-cell"><span>Minimal Failure</span>${{esc(dd.minimal_failure_class || dd.target_failure_class || 'N/A')}} (fsck=${{esc(dd.minimal_fsck_rc ?? dd.target_fsck_rc ?? -1)}})</div>
+          <div class="ddmin-cell"><span>Minimal Failure</span>${{esc(dd.minimal_failure_class || dd.target_failure_class || 'N/A')}} · integrity=${{esc(dd.minimal_integrity ?? dd.target_integrity ?? 'ok')}} · rows=${{esc(dd.minimal_observed_rows ?? 0)}} · fsck=${{esc(dd.minimal_fsck_rc ?? dd.target_fsck_rc ?? -1)}}</div>
           <div class="ddmin-cell"><span>Reduction</span>${{esc(dd.initial_sector_count)}} -> ${{esc(dd.minimal_sector_count)}} sector(s)</div>
           <div class="ddmin-cell"><span>Minimal Sector(s)</span>[${{esc((dd.minimal_sectors || []).join(', '))}}]</div>
           <div class="ddmin-cell"><span>Byte Offset(s)</span>${{esc(offs)}}</div>

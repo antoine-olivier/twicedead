@@ -318,7 +318,9 @@ def run_recovery_and_verify(
 
     if mount_ok and not umount_ok:
         fsck_rc = -2
+        umount_err = umount_res.stderr.strip()
     else:
+        umount_err = ""
         fsck_res = run(["fsck.ext4", "-n", "-f", dev_target], check=False)
         fsck_rc = fsck_res.returncode
     witness = http_json(f"{witness_url}/verify", method="POST", payload={"rows": rows})
@@ -326,7 +328,11 @@ def run_recovery_and_verify(
         json.dumps({"integrity": integrity, "fsck_rc": fsck_rc, "rows": rows}, sort_keys=True).encode("utf-8")
     ).hexdigest()[:16]
 
-    if not mount_ok or not umount_ok or fsck_rc != 0:
+    if not mount_ok:
+        failure_class = "EXT4_CORRUPT"
+    elif not umount_ok:
+        failure_class = "UMOUNT_FAILED"
+    elif fsck_rc != 0:
         failure_class = "EXT4_CORRUPT"
     elif integrity != "ok":
         failure_class = "ENGINE_CORRUPT"
@@ -338,7 +344,9 @@ def run_recovery_and_verify(
     return {
         "engine": engine,
         "mount_ok": mount_ok,
+        "mount_err": mount_res.stderr.strip() if not mount_ok else "",
         "umount_ok": umount_ok,
+        "umount_err": umount_err,
         "fsck_rc": fsck_rc,
         "sqlite_integrity": integrity,
         "engine_integrity": integrity,
@@ -393,9 +401,10 @@ def cmd_probe_crash(
 
     recovery_sectors: list[int] | None = None
     if capture_recovery_diff_dev:
+        # Keep full post-journal-replay sector diff (including block 1 Group Descriptors)
+        # Exclude only block 0 (sectors 0..7: boot sector + primary superblock mount-time)
         raw_rec_sectors = diff_devices(capture_recovery_diff_dev, dev_target)
-        # Exclude reserved ext4 boot/superblock region (< 8 KiB = sectors 0..15)
-        recovery_sectors = [s for s in raw_rec_sectors if s >= 16]
+        recovery_sectors = [s for s in raw_rec_sectors if s >= 8]
 
     out = {
         "mode": mode,
@@ -424,11 +433,11 @@ def attribute_ext4_sector(dev: str, sector: int) -> str:
         for label, pat in (
             ("Primary superblock", r"Primary superblock at (\d+)"),
             ("Backup superblock", r"Backup superblock at (\d+)"),
-            ("Group descriptors", r"Group descriptors at (\d+)-(\d+)"),
-            ("Reserved GDT blocks", r"Reserved GDT blocks at (\d+)-(\d+)"),
+            ("Group descriptors", r"Group descriptors at (\d+)(?:-(\d+))?"),
+            ("Reserved GDT blocks", r"Reserved GDT blocks at (\d+)(?:-(\d+))?"),
             ("Block bitmap", r"Block bitmap at (\d+)"),
             ("Inode bitmap", r"Inode bitmap at (\d+)"),
-            ("Inode table", r"Inode table at (\d+)-(\d+)"),
+            ("Inode table", r"Inode table at (\d+)(?:-(\d+))?"),
         ):
             m = re.search(pat, line)
             if not m:

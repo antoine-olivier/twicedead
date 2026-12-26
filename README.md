@@ -16,7 +16,7 @@ Testing a second power cut during recovery is hard with classic tools:
 
 - **Containers fail**: Mounting corrupted ext4 block devices inside containers risks panicking the shared host kernel.
 - **Cold virtualization stalls**: Running recursive crash trees with full guest reboots takes hours.
-- **Virtax unlocks it**: Sub-100 millisecond memory clones and hot-plugged copy-on-write disks make real-kernel double-crash testing fast.
+- **Virtax unlocks it**: Warm-memory clones averaging 68 milliseconds and hot-plugged copy-on-write disks make real-kernel double-crash testing fast.
 
 ---
 
@@ -26,17 +26,17 @@ Testing a second power cut during recovery is hard with classic tools:
 flowchart LR
   Writer["Writer Machine\nLive SQLite WAL + ext4"] -->|hard vx machine stop| Snap["Dirty Disk Snapshots\nD_snap_0 vs D_snap_1"]
   Writer -->|tx ACKs over private Network| Witness["Witness Machine O\nIsolated Ground Truth"]
-  P0["Warm-RAM Point P0\n479 ms capture"] -->|64 ms avg clones| Gen1["Gen-1 Crash Fanout\n10 VMs per engine"]
+  P0["Warm-RAM Point P0\n479 ms capture"] -->|68 ms avg clones| Gen1["Gen-1 Crash Fanout\n10 VMs per engine"]
   Snap -->|CoW disk hot-plug| Gen1
   Gen1 -->|recovery write diff S1| Gen2["Gen-2 Crash-During-Recovery\n6 VMs per engine"]
   Gen2 -->|verify idempotence + fsck| Witness
-  Gen2 -->|RED branch| Ddmin["Zeller ddmin\nMinimal 512B sector [72]"]
+  Gen2 -->|RED branch| Ddmin["Strict Zeller ddmin\nMinimal 512B sector + dumpe2fs"]
 ```
 
 ### All four Virtax primitives in action
 
 1. **Machines**: Runs unmodified Linux guests and triggers real hardware power cuts via `vx machine stop` while SQLite or the file key-value store stays mounted and uncheckpointed.
-2. **Points**: Captures warm guest memory once into `Point P0` via `vx machine capture`, then clones isolated worker machines in ~64 milliseconds on average.
+2. **Points**: Captures warm guest memory once into `Point P0` via `vx machine capture`, then clones isolated worker machines in ~68 milliseconds on average.
 3. **Disks**: Snapshots block devices via `vx disk copy` and hot-plugs copy-on-write forks into running clones via `vx machine plug`, modeling realistic 4 KiB to 512-byte atomic sector tears.
 4. **Networks**: Isolates **Witness Machine O** on a private Virtax network outside every worker disk blast radius to verify exact committed transaction durability.
 
@@ -57,17 +57,17 @@ flowchart LR
 
 ## Measured performance on Virtax 0.1.21
 
-Measured live on a single-node Virtax 0.1.21 cluster running Linux 6.18.66 guests, multi-engine suite run `1798302457`:
+Measured live on Virtax 0.1.21 running Linux 6.18.66 guests, multi-engine suite run `1798303388`:
 
 | Metric | Live measurement |
 |---|---|
-| Warm Point P0 capture | 479.1 ms, reused across both storage engines |
-| Multi-engine suite | 32 DAG clones plus 7 `ddmin` probe clones across `sqlite` and `posix-kv`, 64.4 ms avg clone, 264.64 s total wall |
-| SQLite WAL, `NORMAL` | 1 of 10 Gen-1 survived; Gen-2 #00 hit `EXT4_CORRUPT` and `SQLITE_ERROR`, `ddmin` shrank 9 -> 1 sector `[72]` at `0x9000` in 3 probes, `proven=True` |
-| POSIX-KV, `buggy` rename | Gen-1 #03 hit `ENGINE_CORRUPT` with `fsck=0`; Gen-2 #00 hit `EXT4_CORRUPT` with `fsck=4`, `ddmin` shrank 16 -> 1 sector `[72]` at `0x9000` in 4 probes, `proven=True` |
-| Physical ext4 attribution | `dumpe2fs` mapped minimal sector `[72]` to `ext4 Group 0 Block bitmap`, 4 KiB block 9 |
+| Warm Point P0 capture | 478.8 ms, reused across both storage engines |
+| Multi-engine suite | 32 DAG clones plus 20 `ddmin` probes across `sqlite` and `posix-kv`, 67.7 ms avg DAG clone, 411.22 s total wall |
+| SQLite WAL, `NORMAL` | 1 of 10 Gen-1 survived; Gen-2 #01/#02 hit `SILENT_DATA_LOSS` with `fsck=0`; Gen-2 #00 hit `EXT4_CORRUPT`, strict `ddmin` shrank 7 -> 5 sectors in 16 probes, `truncated=True` |
+| POSIX-KV, `buggy` rename | Gen-1 #03 hit `ENGINE_CORRUPT` with `fsck=0`; Gen-2 #00 hit `EXT4_CORRUPT` + `KV_CORRUPT` 0/25, strict `ddmin` shrank 11 -> 1 sector `[334]` at `0x29C00` in 4 probes, `proven=True` |
+| Physical ext4 attribution | `dumpe2fs` mapped minimal sector `[334]` to `ext4 Group 0 Inode table`, 4 KiB block 41, while preserving `KV_CORRUPT` and 0/25 rows |
 
-Every `GREEN` clone passed `fsck.ext4 -n -f` with exit code 0, Witness O row equality, and state-hash idempotence.
+Gen-2 replays unordered 512-byte sector subsets of post-journal recovery writes against ext4. Every `GREEN` clone passed `fsck.ext4 -n -f` with exit code 0, Witness O row equality, and state-hash idempotence.
 
 ---
 

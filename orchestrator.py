@@ -411,7 +411,7 @@ def main():
                 raw = vx_exec(
                     m_id,
                     f"python3 /usr/local/bin/guest_ops.py probe_crash /dev/vdb /dev/vdc /tmp/sectors.json "
-                    f"{witness_url} {mode} {frac} {str(tear_4k).lower()} {ref_arg} {engine_name}",
+                    f"{shlex.quote(witness_url)} {shlex.quote(mode)} {float(frac)} {str(tear_4k).lower()} {shlex.quote(ref_arg)} {shlex.quote(engine_name)}",
                 )
                 res = json.loads(raw)
                 res["gen"] = gen
@@ -541,6 +541,8 @@ def main():
                     probe_counter = 0
                     max_probes = 16
                     target_fclass = target_red_g2.get("failure_class", "UNKNOWN")
+                    target_integ = target_red_g2.get("engine_integrity", target_red_g2.get("sqlite_integrity"))
+                    target_witness_ok = bool(target_red_g2.get("witness_ok", False))
                     last_failing_probe: dict | None = None
 
                     def test_subset(sub: list[int]) -> bool:
@@ -570,8 +572,13 @@ def main():
                         tracker.release_disk(bc)
                         tracker.release_disk(tc)
                         tracker.release_disk(sc)
-                        matched = bool(out["failed"]) and (
-                            target_fclass == "UNKNOWN" or out.get("failure_class") == target_fclass
+                        out_integ = out.get("engine_integrity", out.get("sqlite_integrity"))
+                        # Strict predicate: preserve exact (failure_class, engine_integrity, witness_ok)
+                        matched = (
+                            bool(out["failed"])
+                            and out.get("failure_class") == target_fclass
+                            and out_integ == target_integ
+                            and bool(out.get("witness_ok", False)) == target_witness_ok
                         )
                         if matched:
                             last_failing_probe = out
@@ -583,6 +590,7 @@ def main():
 
                     min_probe = last_failing_probe or target_red_g2
                     ddmin_report = {
+                        "predicate": "strict(failure_class,engine_integrity,witness_ok)",
                         "target_gen2_idx": target_red_g2["worker_idx"],
                         "parent_gen1_idx": target_red_g2["parent_gen1_idx"],
                         "target_failure_class": target_fclass,
@@ -690,6 +698,10 @@ def main():
     finally:
         if wit_proc is not None:
             wit_proc.terminate()
+            try:
+                wit_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                wit_proc.kill()
         tracker.cleanup_all()
 
 
