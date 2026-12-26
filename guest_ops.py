@@ -16,6 +16,8 @@ SECTOR_SIZE = 512
 SECTORS_PER_BLOCK = 8  # 4 KiB filesystem block = 8 x 512B atomic disk sectors
 MNT = "/mnt/target"
 DB_PATH = f"{MNT}/ledger.db"
+KV_DIR = f"{MNT}/kv"
+KV_COMPACT = f"{KV_DIR}/compacted.json"
 
 
 def run(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess:
@@ -42,70 +44,123 @@ def device_size_bytes(dev: str) -> int:
         os.close(fd)
 
 
-def cmd_init_disk(dev: str):
+def fsync_dir(path: str):
+    dfd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def cmd_init_disk(dev: str, engine: str = "sqlite"):
     run(["mkfs.ext4", "-F", "-q", "-b", "4096", dev])
     os.makedirs(MNT, exist_ok=True)
     run(["mount", "-t", "ext4", dev, MNT])
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS ledger ("
-        "tx_id INTEGER PRIMARY KEY, amount INTEGER NOT NULL, payload TEXT NOT NULL, payload_sha256 TEXT NOT NULL)"
-    )
-    conn.commit()
-    conn.close()
+    if engine == "sqlite":
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ledger ("
+            "tx_id INTEGER PRIMARY KEY, amount INTEGER NOT NULL, payload TEXT NOT NULL, payload_sha256 TEXT NOT NULL)"
+        )
+        conn.commit()
+        conn.close()
+    elif engine == "posix-kv":
+        os.makedirs(KV_DIR, exist_ok=True)
+        with open(f"{KV_DIR}/manifest.json", "w", encoding="utf-8") as f:
+            json.dump({"schema": "twicedead-posix-kv/1"}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        fsync_dir(KV_DIR)
+    else:
+        raise SystemExit(f"Unsupported engine: {engine}")
     run(["sync"])
     run(["umount", MNT])
-    print(json.dumps({"ok": True, "action": "init_disk", "dev": dev}))
+    print(json.dumps({"ok": True, "action": "init_disk", "engine": engine, "dev": dev}))
 
 
-def cmd_workload_dirty(dev: str, witness_url: str, num_tx: int, sync_mode: str):
+def cmd_workload_dirty(dev: str, witness_url: str, num_tx: int, sync_mode: str, engine: str = "sqlite"):
     """
-    Commit live SQLite WAL transactions and ACK each to Witness O, then leave ext4 mounted
-    and the SQLite -wal file uncheckpointed so the orchestrator can trigger a real hardware
-    power-cut (`vx machine stop`) without clean umount or WAL close.
+    Commit live transactions and ACK each to Witness O, then leave ext4 mounted and
+    active state uncheckpointed so the orchestrator triggers a real hardware power-cut
+    (`vx machine stop`) without clean umount.
     """
     os.makedirs(MNT, exist_ok=True)
     run(["mount", "-t", "ext4", dev, MNT])
     http_json(f"{witness_url}/reset", method="POST", payload={})
 
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute(f"PRAGMA synchronous={sync_mode};")
-    conn.execute("PRAGMA wal_autocheckpoint=0;")
+    live_bytes = 0
+    if engine == "sqlite":
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute(f"PRAGMA synchronous={sync_mode};")
+        conn.execute("PRAGMA wal_autocheckpoint=0;")
 
-    for tx_id in range(1, num_tx + 1):
-        payload = f"twicedead-tx-{tx_id}-" + ("X" * 180)
-        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-        amount = tx_id * 100
-        conn.execute(
-            "INSERT INTO ledger(tx_id, amount, payload, payload_sha256) VALUES (?, ?, ?, ?)",
-            (tx_id, amount, payload, digest),
-        )
-        conn.commit()
-        http_json(
-            f"{witness_url}/ack",
-            method="POST",
-            payload={"tx_id": tx_id, "amount": amount, "payload_sha256": digest},
-        )
+        for tx_id in range(1, num_tx + 1):
+            payload = f"twicedead-tx-{tx_id}-" + ("X" * 180)
+            digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+            amount = tx_id * 100
+            conn.execute(
+                "INSERT INTO ledger(tx_id, amount, payload, payload_sha256) VALUES (?, ?, ?, ?)",
+                (tx_id, amount, payload, digest),
+            )
+            conn.commit()
+            http_json(
+                f"{witness_url}/ack",
+                method="POST",
+                payload={"tx_id": tx_id, "amount": amount, "payload_sha256": digest},
+            )
 
-    # Flush committed WAL pages to block device while keeping SQLite WAL active and ext4 mounted!
-    run(["sync"])
-    wal_size = os.path.getsize(f"{DB_PATH}-wal") if os.path.exists(f"{DB_PATH}-wal") else 0
+        run(["sync"])
+        live_bytes = os.path.getsize(f"{DB_PATH}-wal") if os.path.exists(f"{DB_PATH}-wal") else 0
+    elif engine == "posix-kv":
+        os.makedirs(KV_DIR, exist_ok=True)
+        for tx_id in range(1, num_tx + 1):
+            payload = f"twicedead-kv-{tx_id}-" + ("Y" * 180)
+            digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+            amount = tx_id * 100
+            rec = {"tx_id": tx_id, "amount": amount, "payload": payload, "payload_sha256": digest}
+            tmp_path = f"{KV_DIR}/.tmp_{tx_id}.json"
+            final_path = f"{KV_DIR}/tx_{tx_id:04d}.json"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(rec, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, final_path)
+            if sync_mode.lower() == "strict":
+                fsync_dir(KV_DIR)
+            http_json(
+                f"{witness_url}/ack",
+                method="POST",
+                payload={"tx_id": tx_id, "amount": amount, "payload_sha256": digest},
+            )
+        # Leave one orphan tmp file so recovery has real cleanup + compaction work
+        with open(f"{KV_DIR}/.tmp_orphan.json", "w", encoding="utf-8") as f:
+            f.write('{"partial": true')
+            f.flush()
+        run(["sync"])
+        live_bytes = sum(
+            os.path.getsize(os.path.join(KV_DIR, fn))
+            for fn in os.listdir(KV_DIR)
+            if fn.startswith("tx_") and fn.endswith(".json")
+        )
+    else:
+        raise SystemExit(f"Unsupported engine: {engine}")
+
     print(
         json.dumps(
             {
                 "ok": True,
                 "action": "workload_dirty",
+                "engine": engine,
                 "acked": num_tx,
                 "sync_mode": sync_mode,
-                "wal_bytes_live": wal_size,
+                "wal_bytes_live": live_bytes,
             }
         ),
         flush=True,
     )
-    # Exit abruptly without closing SQLite connection or unmounting ext4.
     os._exit(0)
 
 
@@ -186,26 +241,68 @@ def apply_atomic_sectors(dev_dst: str, dev_src: str, sectors_to_apply: list[int]
         os.fsync(dst.fileno())
 
 
-def run_recovery_and_verify(dev_target: str, witness_url: str, do_checkpoint: bool) -> dict:
+def run_recovery_and_verify(
+    dev_target: str, witness_url: str, do_checkpoint: bool, engine: str = "sqlite"
+) -> dict:
     os.makedirs(MNT, exist_ok=True)
     mount_res = run(["mount", "-t", "ext4", dev_target, MNT], check=False)
     mount_ok = mount_res.returncode == 0
 
     integrity = "MOUNT_FAILED"
     rows: list[dict] = []
-    sqlite_err = ""
+    engine_err = ""
     if mount_ok:
-        try:
-            conn = sqlite3.connect(DB_PATH, timeout=5.0)
-            integrity = str(conn.execute("PRAGMA integrity_check;").fetchone()[0])
-            cur = conn.execute("SELECT tx_id, amount, payload_sha256 FROM ledger ORDER BY tx_id;")
-            rows = [{"tx_id": r[0], "amount": r[1], "payload_sha256": r[2]} for r in cur.fetchall()]
-            if do_checkpoint:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            conn.close()
-        except Exception as e:
-            integrity = "SQLITE_ERROR"
-            sqlite_err = str(e)
+        if engine == "sqlite":
+            try:
+                conn = sqlite3.connect(DB_PATH, timeout=5.0)
+                integrity = str(conn.execute("PRAGMA integrity_check;").fetchone()[0])
+                cur = conn.execute("SELECT tx_id, amount, payload_sha256 FROM ledger ORDER BY tx_id;")
+                rows = [{"tx_id": r[0], "amount": r[1], "payload_sha256": r[2]} for r in cur.fetchall()]
+                if do_checkpoint:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                conn.close()
+            except Exception as e:
+                integrity = "SQLITE_ERROR"
+                engine_err = str(e)
+        elif engine == "posix-kv":
+            try:
+                by_id: dict[int, dict] = {}
+                integrity = "ok"
+                if os.path.exists(KV_COMPACT):
+                    with open(KV_COMPACT, "r", encoding="utf-8") as f:
+                        comp = json.load(f)
+                    for r in comp.get("rows", []):
+                        by_id[int(r["tx_id"])] = r
+                if os.path.isdir(KV_DIR):
+                    for fn in sorted(os.listdir(KV_DIR)):
+                        if fn.startswith("tx_") and fn.endswith(".json"):
+                            p = os.path.join(KV_DIR, fn)
+                            with open(p, "r", encoding="utf-8") as f:
+                                rec = json.load(f)
+                            calc = hashlib.sha256(str(rec["payload"]).encode("utf-8")).hexdigest()
+                            if calc != rec["payload_sha256"]:
+                                integrity = "KV_CHECKSUM_MISMATCH"
+                            by_id[int(rec["tx_id"])] = {
+                                "tx_id": int(rec["tx_id"]),
+                                "amount": int(rec["amount"]),
+                                "payload_sha256": str(rec["payload_sha256"]),
+                            }
+                rows = [by_id[k] for k in sorted(by_id.keys())]
+                if do_checkpoint and integrity == "ok" and os.path.isdir(KV_DIR):
+                    # Real recovery compaction: write compacted snapshot, unlink per-tx files & orphans
+                    tmp_comp = f"{KV_DIR}/.compacted.tmp"
+                    with open(tmp_comp, "w", encoding="utf-8") as f:
+                        json.dump({"rows": rows}, f)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp_comp, KV_COMPACT)
+                    for fn in list(os.listdir(KV_DIR)):
+                        if (fn.startswith("tx_") or fn.startswith(".tmp_")) and fn.endswith(".json"):
+                            os.unlink(os.path.join(KV_DIR, fn))
+                    fsync_dir(KV_DIR)
+            except Exception as e:
+                integrity = "KV_CORRUPT"
+                engine_err = str(e)
         run(["sync"], check=False)
         run(["umount", MNT], check=False)
 
@@ -216,10 +313,12 @@ def run_recovery_and_verify(dev_target: str, witness_url: str, do_checkpoint: bo
     ).hexdigest()[:16]
 
     return {
+        "engine": engine,
         "mount_ok": mount_ok,
         "fsck_rc": fsck_res.returncode,
         "sqlite_integrity": integrity,
-        "sqlite_err": sqlite_err,
+        "engine_integrity": integrity,
+        "sqlite_err": engine_err,
         "witness_ok": witness["ok"],
         "missing_tx_count": len(witness["missing_tx_ids"]),
         "corrupted_tx_count": len(witness["corrupted_tx_ids"]),
@@ -238,6 +337,7 @@ def cmd_probe_crash(
     frac: float,
     tear_4k: bool,
     capture_recovery_diff_dev: str | None = None,
+    engine: str = "sqlite",
 ):
     with open(sectors_json, "r", encoding="utf-8") as f:
         sectors: list[int] = json.load(f)["sectors"]
@@ -258,7 +358,7 @@ def cmd_probe_crash(
             ]
         )
 
-    rec = run_recovery_and_verify(dev_target, witness_url, do_checkpoint=bool(capture_recovery_diff_dev))
+    rec = run_recovery_and_verify(dev_target, witness_url, do_checkpoint=bool(capture_recovery_diff_dev), engine=engine)
 
     recovery_sectors: list[int] | None = None
     if capture_recovery_diff_dev:
@@ -284,15 +384,16 @@ def cmd_probe_subset(
     subset_json: str,
     witness_url: str,
     expected_state_hash: str,
+    engine: str = "sqlite",
 ):
     with open(subset_json, "r", encoding="utf-8") as f:
         chosen: list[int] = json.load(f)["sectors"]
 
     apply_atomic_sectors(dev_target, dev_source, chosen)
-    rec = run_recovery_and_verify(dev_target, witness_url, do_checkpoint=False)
+    rec = run_recovery_and_verify(dev_target, witness_url, do_checkpoint=False, engine=engine)
     idempotent = (
         rec["mount_ok"]
-        and rec["sqlite_integrity"] == "ok"
+        and rec["engine_integrity"] == "ok"
         and rec["witness_ok"]
         and rec["state_hash"] == expected_state_hash
     )
@@ -312,9 +413,15 @@ def cmd_probe_subset(
 if __name__ == "__main__":
     action = sys.argv[1]
     if action == "init_disk":
-        cmd_init_disk(sys.argv[2])
+        cmd_init_disk(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "sqlite")
     elif action == "workload_dirty":
-        cmd_workload_dirty(sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5])
+        cmd_workload_dirty(
+            sys.argv[2],
+            sys.argv[3],
+            int(sys.argv[4]),
+            sys.argv[5],
+            sys.argv[6] if len(sys.argv) > 6 else "sqlite",
+        )
     elif action == "diff":
         cmd_diff(sys.argv[2], sys.argv[3], sys.argv[4])
     elif action == "probe_crash":
@@ -327,6 +434,7 @@ if __name__ == "__main__":
             frac=float(sys.argv[7]),
             tear_4k=(sys.argv[8].lower() == "true"),
             capture_recovery_diff_dev=(sys.argv[9] if len(sys.argv) > 9 and sys.argv[9] != "none" else None),
+            engine=(sys.argv[10] if len(sys.argv) > 10 else "sqlite"),
         )
     elif action == "probe_subset":
         cmd_probe_subset(
@@ -335,6 +443,7 @@ if __name__ == "__main__":
             subset_json=sys.argv[4],
             witness_url=sys.argv[5],
             expected_state_hash=sys.argv[6],
+            engine=(sys.argv[7] if len(sys.argv) > 7 else "sqlite"),
         )
     else:
         raise SystemExit(f"Unknown action: {action}")

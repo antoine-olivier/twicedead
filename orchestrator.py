@@ -163,8 +163,23 @@ def main():
     parser = argparse.ArgumentParser(description="TwiceDead: Virtax Double-Power-Cut Causal DAG")
     parser.add_argument("--out", default="./twicedead-dag.json", help="Output DAG JSON path")
     parser.add_argument("--workers", type=int, default=4, help="Parallel Virtax worker count")
-    parser.add_argument("--txs", type=int, default=25, help="Number of SQLite WAL commits in Gen-0")
+    parser.add_argument("--txs", type=int, default=25, help="Number of committed transactions in Gen-0")
+    parser.add_argument("--engine", choices=["sqlite", "posix-kv"], default="sqlite", help="Storage engine target")
+    parser.add_argument("--sync", default="", help="Sync mode (sqlite: NORMAL|FULL; posix-kv: buggy|strict)")
+    parser.add_argument(
+        "--suite",
+        action="store_true",
+        help="Run multi-engine suite (sqlite:NORMAL + posix-kv:buggy) reusing one warm-RAM Point P0",
+    )
     args = parser.parse_args()
+
+    if args.suite:
+        targets = [("sqlite", "NORMAL", "sq"), ("posix-kv", "buggy", "kv")]
+    else:
+        default_sync = "NORMAL" if args.engine == "sqlite" else "buggy"
+        sync_val = args.sync or default_sync
+        tag = "sq" if args.engine == "sqlite" else "kv"
+        targets = [(args.engine, sync_val, tag)]
 
     t_start = time.monotonic()
     run_id = int(time.time())
@@ -228,328 +243,365 @@ def main():
         witness_url = f"http://{wit_ip}:8080"
         print(f"      Witness Machine O live on {net_id} at {witness_url}", flush=True)
 
-        # 4. Gen-0: Real dirty power-cut via `vx machine stop` while SQLite WAL & ext4 are live!
-        d_base = tracker.add_disk(vx("disk", "create", "64M", "--name", f"v5c-db-{run_id}")["id"])
-        vx("disk", "wait", d_base, parse_json=False)
+        def run_target_engine(engine_name: str, sync_mode: str, tag: str) -> dict:
+            t_eng = time.monotonic()
+            print(f"\n--- Target engine: {engine_name} (sync={sync_mode}) ---", flush=True)
 
-        w_disk = disk_copy(tracker, p0_boot_disk, f"v5c-w-boot-{run_id}")
-        writer_m = tracker.add_machine(
-            vx("machine", "create", w_disk, "--point", p0_id, "--name", f"v5c-writer-{run_id}")["id"]
-        )
-        vx("machine", "wait", writer_m, "running", parse_json=False)
-        vx("machine", "plug", writer_m, "net", "eth0", net_id, parse_json=False)
-        vx("machine", "plug", writer_m, "block", "target", d_base, parse_json=False)
-        wait_for_block_dev(writer_m, "/dev/vdb")
-        wait_for_witness(writer_m, witness_url)
+            # 4. Gen-0: Real dirty power-cut via `vx machine stop` while ext4 & engine state are live!
+            d_base = tracker.add_disk(vx("disk", "create", "64M", "--name", f"v5c-{tag}-db-{run_id}")["id"])
+            vx("disk", "wait", d_base, parse_json=False)
 
-        vx_exec(writer_m, "python3 /usr/local/bin/guest_ops.py init_disk /dev/vdb")
-        vx("machine", "unplug", writer_m, "target", parse_json=False)
-        d_snap_0 = disk_copy(tracker, d_base, f"v5c-snap0-{run_id}")
-
-        vx("machine", "plug", writer_m, "block", "target", d_base, parse_json=False)
-        wait_for_block_dev(writer_m, "/dev/vdb")
-        wl_out = json.loads(
-            vx_exec(writer_m, f"python3 /usr/local/bin/guest_ops.py workload_dirty /dev/vdb {witness_url} {args.txs} NORMAL")
-        )
-        # Hard power-cut WITHOUT umount or SQLite close -> captures real dirty ext4 + live WAL!
-        tracker.release_machine(writer_m)
-        d_snap_1 = disk_copy(tracker, d_base, f"v5c-snap1-{run_id}")
-
-        # Diff D_snap_0 vs D_snap_1 across full 64MiB device
-        diff_disk = disk_copy(tracker, p0_boot_disk, f"v5c-diff-boot-{run_id}")
-        diff_m = tracker.add_machine(
-            vx("machine", "create", diff_disk, "--point", p0_id, "--name", f"v5c-diff-{run_id}")["id"]
-        )
-        vx("machine", "wait", diff_m, "running", parse_json=False)
-        vx("machine", "plug", diff_m, "block", "old", d_snap_0, parse_json=False)
-        vx("machine", "plug", diff_m, "block", "new", d_snap_1, parse_json=False)
-        wait_for_block_dev(diff_m, "/dev/vdc")
-        diff_out = json.loads(vx_exec(diff_m, "python3 /usr/local/bin/guest_ops.py diff /dev/vdb /dev/vdc /tmp/s0.json"))
-        s0_json_str = vx_exec(diff_m, "cat /tmp/s0.json")
-        vx("machine", "unplug", diff_m, "old", parse_json=False)
-        vx("machine", "unplug", diff_m, "new", parse_json=False)
-        tracker.release_machine(diff_m)
-        tracker.release_disk(diff_disk)
-        print(
-            f"[4/6] Gen-0 dirty power-cut recorded: {args.txs} WAL commits "
-            f"(live WAL={wl_out.get('wal_bytes_live', 0)} B) -> {diff_out['changed_count']} modified 512B sectors",
-            flush=True,
-        )
-
-        # 5. Gen-1: Parallel First Power-Cut Fanout
-        gen1_specs = [
-            ("prefix", 0.25, False),
-            ("prefix", 0.50, False),
-            ("prefix", 0.75, True),
-            ("prefix", 0.90, True),
-            ("prefix", 1.00, False),
-            ("reverse", 0.50, False),
-            ("reverse", 0.80, True),
-            ("drop_head", 0.60, False),
-            ("drop_head", 0.85, True),
-            ("stride", 0.50, True),
-        ]
-
-        def run_worker(
-            gen: int,
-            idx: int,
-            src_disk_0: str,
-            src_disk_1: str,
-            sectors_payload: str,
-            spec: tuple[str, float, bool],
-            capture_rec: bool,
-        ):
-            mode, frac, tear_4k = spec
-            tw0 = time.monotonic()
-            boot_c = disk_copy(tracker, p0_boot_disk, f"v5c-g{gen}-b{idx}-{run_id}")
-            tgt_c = disk_copy(tracker, src_disk_0, f"v5c-g{gen}-t{idx}-{run_id}")
-            src_c = disk_copy(tracker, src_disk_1, f"v5c-g{gen}-s{idx}-{run_id}")
-            ref_c = disk_copy(tracker, src_disk_0, f"v5c-g{gen}-r{idx}-{run_id}") if capture_rec else None
-
-            tc0 = time.monotonic()
-            m_id = tracker.add_machine(
-                vx("machine", "create", boot_c, "--point", p0_id, "--name", f"v5c-g{gen}-w{idx}-{run_id}")["id"]
+            w_disk = disk_copy(tracker, p0_boot_disk, f"v5c-{tag}-wb-{run_id}")
+            writer_m = tracker.add_machine(
+                vx("machine", "create", w_disk, "--point", p0_id, "--name", f"v5c-{tag}-w-{run_id}")["id"]
             )
-            vx("machine", "wait", m_id, "running", parse_json=False)
-            clone_ms = round((time.monotonic() - tc0) * 1000, 1)
+            vx("machine", "wait", writer_m, "running", parse_json=False)
+            vx("machine", "plug", writer_m, "net", "eth0", net_id, parse_json=False)
+            vx("machine", "plug", writer_m, "block", "target", d_base, parse_json=False)
+            wait_for_block_dev(writer_m, "/dev/vdb")
+            wait_for_witness(writer_m, witness_url)
 
-            tp0 = time.monotonic()
-            vx("machine", "plug", m_id, "net", "eth0", net_id, parse_json=False)
-            vx("machine", "plug", m_id, "block", "tgt", tgt_c, parse_json=False)
-            vx("machine", "plug", m_id, "block", "src", src_c, parse_json=False)
-            if ref_c:
-                vx("machine", "plug", m_id, "block", "ref", ref_c, parse_json=False)
-            plug_ms = round((time.monotonic() - tp0) * 1000, 1)
-            wait_for_block_dev(m_id, "/dev/vdd" if ref_c else "/dev/vdc")
+            vx_exec(writer_m, f"python3 /usr/local/bin/guest_ops.py init_disk /dev/vdb {engine_name}")
+            vx("machine", "unplug", writer_m, "target", parse_json=False)
+            d_snap_0 = disk_copy(tracker, d_base, f"v5c-{tag}-s0-{run_id}")
 
-            b64_s = base64.b64encode(sectors_payload.encode("utf-8")).decode("ascii")
-            vx_exec(m_id, f"echo '{b64_s}' | base64 -d > /tmp/sectors.json")
-            ref_arg = "/dev/vdd" if ref_c else "none"
-            raw = vx_exec(
-                m_id,
-                f"python3 /usr/local/bin/guest_ops.py probe_crash /dev/vdb /dev/vdc /tmp/sectors.json "
-                f"{witness_url} {mode} {frac} {str(tear_4k).lower()} {ref_arg}",
+            vx("machine", "plug", writer_m, "block", "target", d_base, parse_json=False)
+            wait_for_block_dev(writer_m, "/dev/vdb")
+            wl_out = json.loads(
+                vx_exec(
+                    writer_m,
+                    f"python3 /usr/local/bin/guest_ops.py workload_dirty /dev/vdb {witness_url} "
+                    f"{args.txs} {sync_mode} {engine_name}",
+                )
             )
-            res = json.loads(raw)
-            res["gen"] = gen
-            res["worker_idx"] = idx
-            res["clone_ms"] = clone_ms
-            res["plug_ms"] = plug_ms
-            res["total_ms"] = round((time.monotonic() - tw0) * 1000, 1)
+            tracker.release_machine(writer_m)
+            tracker.release_disk(w_disk)
+            d_snap_1 = disk_copy(tracker, d_base, f"v5c-{tag}-s1-{run_id}")
+            tracker.release_disk(d_base)
 
-            if capture_rec and (res["recovery_wrote_sectors"] or 0) > 0 and res["mount_ok"]:
-                vx("machine", "unplug", m_id, "tgt", parse_json=False)
-                vx("machine", "unplug", m_id, "ref", parse_json=False)
-                res["_pre_rec_disk"] = ref_c
-                res["_post_rec_disk"] = tgt_c
-            else:
+            diff_disk = disk_copy(tracker, p0_boot_disk, f"v5c-{tag}-db2-{run_id}")
+            diff_m = tracker.add_machine(
+                vx("machine", "create", diff_disk, "--point", p0_id, "--name", f"v5c-{tag}-df-{run_id}")["id"]
+            )
+            vx("machine", "wait", diff_m, "running", parse_json=False)
+            vx("machine", "plug", diff_m, "block", "old", d_snap_0, parse_json=False)
+            vx("machine", "plug", diff_m, "block", "new", d_snap_1, parse_json=False)
+            wait_for_block_dev(diff_m, "/dev/vdc")
+            diff_out = json.loads(vx_exec(diff_m, "python3 /usr/local/bin/guest_ops.py diff /dev/vdb /dev/vdc /tmp/s0.json"))
+            s0_json_str = vx_exec(diff_m, "cat /tmp/s0.json")
+            vx("machine", "unplug", diff_m, "old", parse_json=False)
+            vx("machine", "unplug", diff_m, "new", parse_json=False)
+            tracker.release_machine(diff_m)
+            tracker.release_disk(diff_disk)
+            print(
+                f"[4/6] Gen-0 dirty power-cut ({engine_name}/{sync_mode}): {args.txs} commits "
+                f"(live={wl_out.get('wal_bytes_live', 0)} B) -> {diff_out['changed_count']} modified 512B sectors",
+                flush=True,
+            )
+
+            gen1_specs = [
+                ("prefix", 0.25, False),
+                ("prefix", 0.50, False),
+                ("prefix", 0.75, True),
+                ("prefix", 0.90, True),
+                ("prefix", 1.00, False),
+                ("reverse", 0.50, False),
+                ("reverse", 0.80, True),
+                ("drop_head", 0.60, False),
+                ("drop_head", 0.85, True),
+                ("stride", 0.50, True),
+            ]
+
+            def run_worker(
+                gen: int,
+                idx: int,
+                src_disk_0: str,
+                src_disk_1: str,
+                sectors_payload: str,
+                spec: tuple[str, float, bool],
+                capture_rec: bool,
+            ):
+                mode, frac, tear_4k = spec
+                tw0 = time.monotonic()
+                boot_c = disk_copy(tracker, p0_boot_disk, f"v5c-{tag}-g{gen}-b{idx}-{run_id}")
+                tgt_c = disk_copy(tracker, src_disk_0, f"v5c-{tag}-g{gen}-t{idx}-{run_id}")
+                src_c = disk_copy(tracker, src_disk_1, f"v5c-{tag}-g{gen}-s{idx}-{run_id}")
+                ref_c = disk_copy(tracker, src_disk_0, f"v5c-{tag}-g{gen}-r{idx}-{run_id}") if capture_rec else None
+
+                tc0 = time.monotonic()
+                m_id = tracker.add_machine(
+                    vx("machine", "create", boot_c, "--point", p0_id, "--name", f"v5c-{tag}-g{gen}-w{idx}-{run_id}")["id"]
+                )
+                vx("machine", "wait", m_id, "running", parse_json=False)
+                clone_ms = round((time.monotonic() - tc0) * 1000, 1)
+
+                tp0 = time.monotonic()
+                vx("machine", "plug", m_id, "net", "eth0", net_id, parse_json=False)
+                vx("machine", "plug", m_id, "block", "tgt", tgt_c, parse_json=False)
+                vx("machine", "plug", m_id, "block", "src", src_c, parse_json=False)
+                if ref_c:
+                    vx("machine", "plug", m_id, "block", "ref", ref_c, parse_json=False)
+                plug_ms = round((time.monotonic() - tp0) * 1000, 1)
+                wait_for_block_dev(m_id, "/dev/vdd" if ref_c else "/dev/vdc")
+
+                b64_s = base64.b64encode(sectors_payload.encode("utf-8")).decode("ascii")
+                vx_exec(m_id, f"echo '{b64_s}' | base64 -d > /tmp/sectors.json")
+                ref_arg = "/dev/vdd" if ref_c else "none"
+                raw = vx_exec(
+                    m_id,
+                    f"python3 /usr/local/bin/guest_ops.py probe_crash /dev/vdb /dev/vdc /tmp/sectors.json "
+                    f"{witness_url} {mode} {frac} {str(tear_4k).lower()} {ref_arg} {engine_name}",
+                )
+                res = json.loads(raw)
+                res["gen"] = gen
+                res["worker_idx"] = idx
+                res["clone_ms"] = clone_ms
+                res["plug_ms"] = plug_ms
+                res["total_ms"] = round((time.monotonic() - tw0) * 1000, 1)
+
+                if capture_rec and (res["recovery_wrote_sectors"] or 0) > 0 and res["mount_ok"]:
+                    vx("machine", "unplug", m_id, "tgt", parse_json=False)
+                    vx("machine", "unplug", m_id, "ref", parse_json=False)
+                    res["_pre_rec_disk"] = ref_c
+                    res["_post_rec_disk"] = tgt_c
+                else:
+                    tracker.release_machine(m_id)
+                    tracker.release_disk(boot_c)
+                    tracker.release_disk(tgt_c)
+                    tracker.release_disk(src_c)
+                    if ref_c:
+                        tracker.release_disk(ref_c)
+                    return res
+
                 tracker.release_machine(m_id)
                 tracker.release_disk(boot_c)
-                tracker.release_disk(tgt_c)
                 tracker.release_disk(src_c)
-                if ref_c:
-                    tracker.release_disk(ref_c)
                 return res
 
-            tracker.release_machine(m_id)
-            tracker.release_disk(boot_c)
-            tracker.release_disk(src_c)
-            return res
-
-        print(f"[5/6] Running Gen-1 fanout ({len(gen1_specs)} parallel warm-RAM Virtax clones)...", flush=True)
-        t_g1 = time.monotonic()
-        gen1_results = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
-            futs = [
-                ex.submit(run_worker, 1, i, d_snap_0, d_snap_1, s0_json_str, spec, True)
-                for i, spec in enumerate(gen1_specs)
-            ]
-            for f in concurrent.futures.as_completed(futs):
-                gen1_results.append(f.result())
-        gen1_results.sort(key=lambda r: r["worker_idx"])
-        g1_sec = round(time.monotonic() - t_g1, 2)
-
-        for r in gen1_results:
-            rec_w = r["recovery_wrote_sectors"] or 0
-            status = (
-                "GREEN"
-                if (r["witness_ok"] and r["sqlite_integrity"] == "ok" and rec_w == 0)
-                else ("AMBER" if (r["witness_ok"] and r["sqlite_integrity"] == "ok") else "RED")
-            )
-            r["status"] = status
-            print(
-                f"   Gen-1 #{r['worker_idx']:02d} [{status:5s}] {r['mode']:9s} frac={r['frac']:.2f} tear4k={str(r['tear_4k_block']):5s} "
-                f"clone={r['clone_ms']:5.1f}ms plug={r['plug_ms']:4.1f}ms rows={r['observed_rows']}/{r['expected_rows']} "
-                f"rec_writes={rec_w} integrity={r['sqlite_integrity']}",
-                flush=True,
-            )
-
-        # 6. Gen-2: Recursive Crash-DURING-Recovery on AMBER Gen-1 survivors
-        gen2_parents = [r for r in gen1_results if "_pre_rec_disk" in r and r["status"] == "AMBER"][:2]
-        gen2_specs = [
-            ("prefix", 0.20, True),
-            ("prefix", 0.50, True),
-            ("prefix", 0.80, True),
-            ("reverse", 0.40, True),
-            ("drop_head", 0.50, True),
-            ("stride", 0.50, True),
-        ]
-        gen2_results = []
-        t_g2 = time.monotonic()
-        if gen2_parents:
-            print(
-                f"[6/6] Running Gen-2 Crash-DURING-Recovery ({len(gen2_parents)} parents x {len(gen2_specs)} = "
-                f"{len(gen2_parents) * len(gen2_specs)} clones)...",
-                flush=True,
-            )
+            print(f"[5/6] Running Gen-1 fanout ({len(gen1_specs)} parallel warm-RAM Virtax clones)...", flush=True)
+            t_g1 = time.monotonic()
+            gen1_results = []
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
-                futs = []
-                g2_idx = 0
-                for p in gen2_parents:
-                    s1_payload = json.dumps({"sectors": p["recovery_sectors"]})
-                    for spec in gen2_specs:
-                        futs.append(
-                            (
-                                p["worker_idx"],
-                                p["state_hash"],
-                                ex.submit(
-                                    run_worker,
-                                    2,
-                                    g2_idx,
-                                    p["_pre_rec_disk"],
-                                    p["_post_rec_disk"],
-                                    s1_payload,
-                                    spec,
-                                    False,
-                                ),
-                            )
-                        )
-                        g2_idx += 1
-                for parent_idx, parent_hash, f in futs:
-                    r = f.result()
-                    r["parent_gen1_idx"] = parent_idx
-                    r["idempotent"] = (
-                        r["state_hash"] == parent_hash and r["witness_ok"] and r["sqlite_integrity"] == "ok"
-                    )
-                    r["status"] = "GREEN" if r["idempotent"] else "RED"
-                    gen2_results.append(r)
-                    print(
-                        f"   Gen-2 #{r['worker_idx']:02d} (<-G1#{parent_idx:02d}) [{r['status']:5s}] {r['mode']:9s} frac={r['frac']:.2f} "
-                        f"clone={r['clone_ms']:5.1f}ms rows={r['observed_rows']}/{r['expected_rows']} "
-                        f"idempotent={r['idempotent']} integrity={r['sqlite_integrity']}",
-                        flush=True,
-                    )
-        g2_sec = round(time.monotonic() - t_g2, 2)
+                futs = [
+                    ex.submit(run_worker, 1, i, d_snap_0, d_snap_1, s0_json_str, spec, True)
+                    for i, spec in enumerate(gen1_specs)
+                ]
+                for f in concurrent.futures.as_completed(futs):
+                    gen1_results.append(f.result())
+            gen1_results.sort(key=lambda r: r["worker_idx"])
+            g1_sec = round(time.monotonic() - t_g1, 2)
 
-        # 7. Sequential ddmin bisection with atomic 512B sectors & fixed-point oracle (no moving tear!)
-        ddmin_report = None
-        first_red_g2 = next((r for r in gen2_results if r["status"] == "RED"), None)
-        if first_red_g2 is not None:
-            parent_rec = next((p for p in gen2_parents if p["worker_idx"] == first_red_g2["parent_gen1_idx"]), None)
-            if parent_rec is not None:
-                t_dd = time.monotonic()
-                cur_set = list(first_red_g2.get("applied_sector_list", []))
-                initial_len = len(cur_set)
-                dd_steps = 0
-
-                def test_subset(sub: list[int]) -> bool:
-                    nonlocal dd_steps
-                    dd_steps += 1
-                    bc = disk_copy(tracker, p0_boot_disk, f"v5c-dd-b{dd_steps}-{run_id}")
-                    tc = disk_copy(tracker, parent_rec["_pre_rec_disk"], f"v5c-dd-t{dd_steps}-{run_id}")
-                    sc = disk_copy(tracker, parent_rec["_post_rec_disk"], f"v5c-dd-s{dd_steps}-{run_id}")
-                    mid = tracker.add_machine(
-                        vx("machine", "create", bc, "--point", p0_id, "--name", f"v5c-dd-{dd_steps}-{run_id}")["id"]
-                    )
-                    vx("machine", "wait", mid, "running", parse_json=False)
-                    vx("machine", "plug", mid, "net", "eth0", net_id, parse_json=False)
-                    vx("machine", "plug", mid, "block", "tgt", tc, parse_json=False)
-                    vx("machine", "plug", mid, "block", "src", sc, parse_json=False)
-                    wait_for_block_dev(mid, "/dev/vdc")
-                    b64 = base64.b64encode(json.dumps({"sectors": sub}).encode("utf-8")).decode("ascii")
-                    vx_exec(mid, f"echo '{b64}' | base64 -d > /tmp/sub.json")
-                    out = json.loads(
-                        vx_exec(
-                            mid,
-                            f"python3 /usr/local/bin/guest_ops.py probe_subset /dev/vdb /dev/vdc /tmp/sub.json "
-                            f"{witness_url} {parent_rec['state_hash']}",
-                        )
-                    )
-                    tracker.release_machine(mid)
-                    tracker.release_disk(bc)
-                    tracker.release_disk(tc)
-                    tracker.release_disk(sc)
-                    return bool(out["failed"])
-
-                n = 2
-                while len(cur_set) >= 2 and dd_steps < 12:
-                    chunk_sz = max(1, len(cur_set) // n)
-                    reduced = False
-                    for start in range(0, len(cur_set), chunk_sz):
-                        part = cur_set[start : start + chunk_sz]
-                        if part and len(part) < len(cur_set) and test_subset(part):
-                            cur_set = part
-                            n = 2
-                            reduced = True
-                            break
-                    if not reduced:
-                        if n >= len(cur_set):
-                            break
-                        n = min(len(cur_set), n * 2)
-
-                ddmin_report = {
-                    "target_gen2_idx": first_red_g2["worker_idx"],
-                    "parent_gen1_idx": first_red_g2["parent_gen1_idx"],
-                    "initial_sector_count": initial_len,
-                    "minimal_sector_count": len(cur_set),
-                    "minimal_sectors": cur_set,
-                    "minimal_byte_offsets": [s * 512 for s in cur_set],
-                    "ddmin_probes": dd_steps,
-                    "ddmin_wall_sec": round(time.monotonic() - t_dd, 2),
-                }
+            for r in gen1_results:
+                rec_w = r["recovery_wrote_sectors"] or 0
+                integ = r.get("engine_integrity", r.get("sqlite_integrity"))
+                status = (
+                    "GREEN"
+                    if (r["witness_ok"] and integ == "ok" and rec_w == 0)
+                    else ("AMBER" if (r["witness_ok"] and integ == "ok") else "RED")
+                )
+                r["status"] = status
                 print(
-                    f"[ddmin] Shrunk Gen-2 #{first_red_g2['worker_idx']:02d} from {initial_len} -> "
-                    f"{len(cur_set)} minimal atomic sector(s) {cur_set} in {dd_steps} probes ({ddmin_report['ddmin_wall_sec']}s)",
+                    f"   Gen-1 #{r['worker_idx']:02d} [{status:5s}] {r['mode']:9s} frac={r['frac']:.2f} tear4k={str(r['tear_4k_block']):5s} "
+                    f"clone={r['clone_ms']:5.1f}ms plug={r['plug_ms']:4.1f}ms rows={r['observed_rows']}/{r['expected_rows']} "
+                    f"rec_writes={rec_w} integrity={integ}",
                     flush=True,
                 )
 
-        # Strip internal disk handles before serializing DAG JSON
-        for r in gen1_results:
-            r.pop("_pre_rec_disk", None)
-            r.pop("_post_rec_disk", None)
-            r.pop("applied_sector_list", None)
-        for r in gen2_results:
-            r.pop("applied_sector_list", None)
+            gen2_parents = [r for r in gen1_results if "_pre_rec_disk" in r and r["status"] == "AMBER"][:2]
+            gen2_specs = [
+                ("prefix", 0.20, True),
+                ("prefix", 0.50, True),
+                ("prefix", 0.80, True),
+                ("reverse", 0.40, True),
+                ("drop_head", 0.50, True),
+                ("stride", 0.50, True),
+            ]
+            gen2_results = []
+            t_g2 = time.monotonic()
+            if gen2_parents:
+                print(
+                    f"[6/6] Running Gen-2 Crash-DURING-Recovery ({len(gen2_parents)} parents x {len(gen2_specs)} = "
+                    f"{len(gen2_parents) * len(gen2_specs)} clones)...",
+                    flush=True,
+                )
+                with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
+                    futs = []
+                    g2_idx = 0
+                    for p in gen2_parents:
+                        s1_payload = json.dumps({"sectors": p["recovery_sectors"]})
+                        for spec in gen2_specs:
+                            futs.append(
+                                (
+                                    p["worker_idx"],
+                                    p["state_hash"],
+                                    ex.submit(
+                                        run_worker,
+                                        2,
+                                        g2_idx,
+                                        p["_pre_rec_disk"],
+                                        p["_post_rec_disk"],
+                                        s1_payload,
+                                        spec,
+                                        False,
+                                    ),
+                                )
+                            )
+                            g2_idx += 1
+                    for parent_idx, parent_hash, f in futs:
+                        r = f.result()
+                        integ = r.get("engine_integrity", r.get("sqlite_integrity"))
+                        r["parent_gen1_idx"] = parent_idx
+                        r["idempotent"] = r["state_hash"] == parent_hash and r["witness_ok"] and integ == "ok"
+                        r["status"] = "GREEN" if r["idempotent"] else "RED"
+                        gen2_results.append(r)
+                        print(
+                            f"   Gen-2 #{r['worker_idx']:02d} (<-G1#{parent_idx:02d}) [{r['status']:5s}] {r['mode']:9s} frac={r['frac']:.2f} "
+                            f"clone={r['clone_ms']:5.1f}ms rows={r['observed_rows']}/{r['expected_rows']} "
+                            f"idempotent={r['idempotent']} integrity={integ}",
+                            flush=True,
+                        )
+            g2_sec = round(time.monotonic() - t_g2, 2)
 
-        total_clones = len(gen1_results) + len(gen2_results)
+            ddmin_report = None
+            first_red_g2 = next((r for r in gen2_results if r["status"] == "RED"), None)
+            if first_red_g2 is not None:
+                parent_rec = next((p for p in gen2_parents if p["worker_idx"] == first_red_g2["parent_gen1_idx"]), None)
+                if parent_rec is not None:
+                    t_dd = time.monotonic()
+                    cur_set = list(first_red_g2.get("applied_sector_list", []))
+                    initial_len = len(cur_set)
+                    dd_steps = 0
+
+                    def test_subset(sub: list[int]) -> bool:
+                        nonlocal dd_steps
+                        dd_steps += 1
+                        bc = disk_copy(tracker, p0_boot_disk, f"v5c-{tag}-ddb{dd_steps}-{run_id}")
+                        tc = disk_copy(tracker, parent_rec["_pre_rec_disk"], f"v5c-{tag}-ddt{dd_steps}-{run_id}")
+                        sc = disk_copy(tracker, parent_rec["_post_rec_disk"], f"v5c-{tag}-dds{dd_steps}-{run_id}")
+                        mid = tracker.add_machine(
+                            vx("machine", "create", bc, "--point", p0_id, "--name", f"v5c-{tag}-dd{dd_steps}-{run_id}")["id"]
+                        )
+                        vx("machine", "wait", mid, "running", parse_json=False)
+                        vx("machine", "plug", mid, "net", "eth0", net_id, parse_json=False)
+                        vx("machine", "plug", mid, "block", "tgt", tc, parse_json=False)
+                        vx("machine", "plug", mid, "block", "src", sc, parse_json=False)
+                        wait_for_block_dev(mid, "/dev/vdc")
+                        b64 = base64.b64encode(json.dumps({"sectors": sub}).encode("utf-8")).decode("ascii")
+                        vx_exec(mid, f"echo '{b64}' | base64 -d > /tmp/sub.json")
+                        out = json.loads(
+                            vx_exec(
+                                mid,
+                                f"python3 /usr/local/bin/guest_ops.py probe_subset /dev/vdb /dev/vdc /tmp/sub.json "
+                                f"{witness_url} {parent_rec['state_hash']} {engine_name}",
+                            )
+                        )
+                        tracker.release_machine(mid)
+                        tracker.release_disk(bc)
+                        tracker.release_disk(tc)
+                        tracker.release_disk(sc)
+                        return bool(out["failed"])
+
+                    n = 2
+                    while len(cur_set) >= 2 and dd_steps < 12:
+                        chunk_sz = max(1, len(cur_set) // n)
+                        reduced = False
+                        for start in range(0, len(cur_set), chunk_sz):
+                            part = cur_set[start : start + chunk_sz]
+                            if part and len(part) < len(cur_set) and test_subset(part):
+                                cur_set = part
+                                n = 2
+                                reduced = True
+                                break
+                        if not reduced:
+                            if n >= len(cur_set):
+                                break
+                            n = min(len(cur_set), n * 2)
+
+                    ddmin_report = {
+                        "target_gen2_idx": first_red_g2["worker_idx"],
+                        "parent_gen1_idx": first_red_g2["parent_gen1_idx"],
+                        "initial_sector_count": initial_len,
+                        "minimal_sector_count": len(cur_set),
+                        "minimal_sectors": cur_set,
+                        "minimal_byte_offsets": [s * 512 for s in cur_set],
+                        "ddmin_probes": dd_steps,
+                        "ddmin_wall_sec": round(time.monotonic() - t_dd, 2),
+                    }
+                    print(
+                        f"[ddmin] Shrunk {engine_name} Gen-2 #{first_red_g2['worker_idx']:02d} from {initial_len} -> "
+                        f"{len(cur_set)} minimal atomic sector(s) {cur_set} in {dd_steps} probes ({ddmin_report['ddmin_wall_sec']}s)",
+                        flush=True,
+                    )
+
+            for r in gen1_results:
+                pre_d = r.pop("_pre_rec_disk", None)
+                post_d = r.pop("_post_rec_disk", None)
+                if pre_d:
+                    tracker.release_disk(pre_d)
+                if post_d:
+                    tracker.release_disk(post_d)
+                r.pop("applied_sector_list", None)
+            for r in gen2_results:
+                r.pop("applied_sector_list", None)
+            tracker.release_disk(d_snap_0)
+            tracker.release_disk(d_snap_1)
+
+            clones = len(gen1_results) + len(gen2_results)
+            return {
+                "target_engine": engine_name,
+                "sync_mode": sync_mode,
+                "gen0_wal_bytes_live": wl_out.get("wal_bytes_live", 0),
+                "gen0_modified_sectors": diff_out["changed_count"],
+                "total_real_kernel_clones": clones,
+                "avg_point_clone_ms": round(
+                    sum(r["clone_ms"] for r in gen1_results + gen2_results) / max(1, clones), 1
+                ),
+                "gen1_avg_plug_ms": round(
+                    sum(r["plug_ms"] for r in gen1_results) / max(1, len(gen1_results)), 1
+                ),
+                "gen2_avg_plug_ms": round(
+                    sum(r["plug_ms"] for r in gen2_results) / max(1, len(gen2_results)), 1
+                ),
+                "gen1_wall_sec": g1_sec,
+                "gen2_wall_sec": g2_sec,
+                "engine_wall_sec": round(time.monotonic() - t_eng, 2),
+                "gen1_results": gen1_results,
+                "gen2_results": gen2_results,
+                "ddmin_report": ddmin_report,
+            }
+
+        engine_runs = [run_target_engine(eng, sm, tag) for eng, sm, tag in targets]
+        all_clones = sum(er["total_real_kernel_clones"] for er in engine_runs)
+        all_workers = [w for er in engine_runs for w in (er["gen1_results"] + er["gen2_results"])]
         total_sec = round(time.monotonic() - t_start, 2)
-        avg_clone_ms = round(sum(r["clone_ms"] for r in gen1_results + gen2_results) / max(1, total_clones), 1)
-        g1_plug_ms = round(sum(r["plug_ms"] for r in gen1_results) / max(1, len(gen1_results)), 1)
-        g2_plug_ms = round(sum(r["plug_ms"] for r in gen2_results) / max(1, len(gen2_results)), 1)
+        avg_clone_ms = round(sum(w["clone_ms"] for w in all_workers) / max(1, len(all_workers)), 1)
 
+        primary = engine_runs[0]
         dag = {
             "run_id": run_id,
             "engine": "TwiceDead (Virtax Double-Power-Cut Causal DAG)",
             "virtax_version": vx_version,
             "guest_kernel": guest_kernel,
             "p0_capture_ms": p0_ms,
-            "gen0_wal_bytes_live": wl_out.get("wal_bytes_live", 0),
-            "gen0_modified_sectors": diff_out["changed_count"],
-            "total_real_kernel_clones": total_clones,
+            "suite_mode": bool(args.suite),
+            "total_real_kernel_clones": all_clones,
             "avg_point_clone_ms": avg_clone_ms,
-            "gen1_avg_plug_ms": g1_plug_ms,
-            "gen2_avg_plug_ms": g2_plug_ms,
-            "gen1_wall_sec": g1_sec,
-            "gen2_wall_sec": g2_sec,
             "total_wall_sec": total_sec,
-            "gen1_results": gen1_results,
-            "gen2_results": gen2_results,
-            "ddmin_report": ddmin_report,
+            "engine_runs": engine_runs,
+            "gen0_wal_bytes_live": primary["gen0_wal_bytes_live"],
+            "gen0_modified_sectors": primary["gen0_modified_sectors"],
+            "gen1_avg_plug_ms": primary["gen1_avg_plug_ms"],
+            "gen2_avg_plug_ms": primary["gen2_avg_plug_ms"],
+            "gen1_wall_sec": primary["gen1_wall_sec"],
+            "gen2_wall_sec": primary["gen2_wall_sec"],
+            "gen1_results": primary["gen1_results"],
+            "gen2_results": primary["gen2_results"],
+            "ddmin_report": primary["ddmin_report"],
         }
         out_path = Path(args.out)
         out_path.write_text(json.dumps(dag, indent=2), encoding="utf-8")
         print(
-            f"\n=== DONE: {total_clones} clones in {g1_sec + g2_sec:.2f}s "
+            f"\n=== DONE: {all_clones} clones across {len(engine_runs)} engine(s) "
             f"(total wall {total_sec:.2f}s, avg clone={avg_clone_ms}ms) -> {out_path} ===",
             flush=True,
         )

@@ -46,35 +46,37 @@ flowchart LR
 
 | File | Role |
 |---|---|
-| `orchestrator.py` | End-to-end Virtax coordinator: Gen-0 dirty stop, Gen-1 fanout, Gen-2 recursive crashes, and sequential `ddmin` |
-| `guest_ops.py` | Guest ext4 + SQLite workload, full-device 512-byte diffing, 4 KiB block tears, and recovery checks |
+| `orchestrator.py` | Multi-engine Virtax coordinator for `sqlite` and `posix-kv`: Gen-0 dirty stop, Gen-1 fanout, Gen-2 recursive crashes, and sequential `ddmin` |
+| `guest_ops.py` | Guest ext4 workloads for `sqlite` WAL and `posix-kv` atomic rename with compaction, full-device 512-byte diffing, and 4 KiB block tears |
 | `witness.py` | Thread-safe isolated Witness server verifying committed transactions over the private Virtax network |
+| `report.py` | Standalone offline HTML incident report generator comparing engines side by side with `ddmin` sector offsets |
 | `cleanup_virtax.py` | Safe cleanup helper removing only `v5c-*` resources on the target cluster |
 
 ---
 
 ## Measured performance on Virtax 0.1.21
 
-Measured live on a single-node Virtax 0.1.21 cluster running Linux 6.18.66 guests, run `1798297055`:
+Measured live on a single-node Virtax 0.1.21 cluster running Linux 6.18.66 guests, multi-engine suite run `1798297941`:
 
 | Metric | Live measurement |
 |---|---|
-| Gen-0 dirty power cut | 25 SQLite WAL commits, 115,392 B live WAL, 190 modified 512 B sectors |
-| Warm Point P0 capture | 478.9 ms |
-| Clone speed | 59.1 ms average per Point clone, 36.0 ms minimum |
-| Hot-plug speed | 41.0 ms average in Gen-1, 31.1 ms average in Gen-2 |
-| Execution wall time | 62.82 s for 16 real-kernel clones, 143.13 s total including setup and `ddmin` |
+| Warm Point P0 capture | 473.1 ms, reused across both storage engines |
+| Multi-engine suite | 32 real-kernel clones across `sqlite` WAL and `posix-kv` atomic rename, 68.2 ms avg clone |
+| SQLite WAL, `NORMAL` | Gen-2 triggered `SQLITE_ERROR`, `ddmin` shrank 8 -> 1 sector `[80]` at `0xA000` in 4 probes |
+| POSIX-KV, `buggy` rename | Gen-2 triggered `KV_CORRUPT`, `ddmin` shrank 51 -> 1 sector `[334]` at `0x29C00` in 7 probes |
+| Cleanup hygiene | 0 leaked Virtax machines after run |
 
-Gen-2 triggered both silent data loss and `SQLITE_ERROR` corruption against Witness O. Sequential `ddmin` shrank the failing branch from 8 sectors to 1 minimal 512-byte sector, `[80]`, in 4 probes.
+Both engines survived Gen-1 recovery and then failed idempotence under a second power cut during recovery.
 
 ---
 
 ## Quick start
 
-Configure `VIRTAX_API` and `VIRTAX_API_KEY` for your Virtax cluster, then run:
+Configure `VIRTAX_API` and `VIRTAX_API_KEY` for your Virtax cluster, then run the multi-engine suite and generate the offline HTML report:
 
 ```bash
-python3 orchestrator.py --out ./twicedead-dag.json
+python3 orchestrator.py --suite --out ./twicedead-suite.json
+python3 report.py ./twicedead-suite.json --out ./twicedead-report.html
 python3 cleanup_virtax.py
 ```
 
