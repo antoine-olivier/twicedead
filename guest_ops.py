@@ -76,7 +76,7 @@ def cmd_workload_dirty(dev: str, witness_url: str, num_tx: int, sync_mode: str):
     conn.execute("PRAGMA wal_autocheckpoint=0;")
 
     for tx_id in range(1, num_tx + 1):
-        payload = f"doublecut-tx-{tx_id}-" + ("X" * 180)
+        payload = f"twicedead-tx-{tx_id}-" + ("X" * 180)
         digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
         amount = tx_id * 100
         conn.execute(

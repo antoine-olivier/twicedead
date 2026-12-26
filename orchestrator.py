@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DoubleCut — Recursive Crash-During-Recovery Causal DAG Orchestrator on Virtax.
+TwiceDead — Recursive Crash-During-Recovery Causal DAG Orchestrator on Virtax.
 Exploits all 4 native Virtax primitives:
   - Machines (Linux KVM OCI guests + real hard power-cut via `vx machine stop`)
   - Disks    (CoW block copies + hot-plug `vx machine plug`)
@@ -160,8 +160,8 @@ def wait_for_witness(machine_id: str, witness_url: str):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="DoubleCut: Virtax Double-Power-Cut Causal DAG")
-    parser.add_argument("--out", default="./doublecut-dag.json", help="Output DAG JSON path")
+    parser = argparse.ArgumentParser(description="TwiceDead: Virtax Double-Power-Cut Causal DAG")
+    parser.add_argument("--out", default="./twicedead-dag.json", help="Output DAG JSON path")
     parser.add_argument("--workers", type=int, default=4, help="Parallel Virtax worker count")
     parser.add_argument("--txs", type=int, default=25, help="Number of SQLite WAL commits in Gen-0")
     args = parser.parse_args()
@@ -171,7 +171,7 @@ def main():
     tracker = ResourceTracker()
     wit_proc = None
 
-    print(f"=== DoubleCut: Virtax Double-Power-Cut Causal DAG (run {run_id}) ===", flush=True)
+    print(f"=== TwiceDead: Virtax Double-Power-Cut Causal DAG (run {run_id}) ===", flush=True)
     vx_version = vx("version", parse_json=False, check=False) or "unknown"
 
     try:
@@ -529,7 +529,7 @@ def main():
 
         dag = {
             "run_id": run_id,
-            "engine": "DoubleCut (Virtax Double-Power-Cut Causal DAG)",
+            "engine": "TwiceDead (Virtax Double-Power-Cut Causal DAG)",
             "virtax_version": vx_version,
             "guest_kernel": guest_kernel,
             "p0_capture_ms": p0_ms,

@@ -1,14 +1,14 @@
-# DoubleCut
+# TwiceDead
 
 **Recursive crash-during-recovery fuzzer built natively on Virtax.**
 
-DoubleCut tests what happens when power fails a second time right in the middle of database and filesystem recovery.
+TwiceDead tests what happens when power fails a second time right in the middle of database and filesystem recovery.
 
-Built for the **Virtax Holiday Hackathon**, DoubleCut uses all four Virtax primitives to run dozens of real Linux kernel crash-recovery tests in under a minute.
+Built for the **Virtax Holiday Hackathon**, TwiceDead uses all four Virtax primitives to run dozens of real Linux kernel crash-recovery tests in under a minute.
 
 ---
 
-## Why DoubleCut exists
+## Why TwiceDead exists
 
 Single power-cut tests can hide dangerous durability bugs. A database can survive the first crash while still rewriting journal and metadata blocks during recovery.
 
@@ -74,7 +74,7 @@ Gen-2 triggered both silent data loss and `SQLITE_ERROR` corruption against Witn
 Configure `VIRTAX_API` and `VIRTAX_API_KEY` for your Virtax cluster, then run:
 
 ```bash
-python3 orchestrator.py --out ./doublecut-dag.json
+python3 orchestrator.py --out ./twicedead-dag.json
 python3 cleanup_virtax.py
 ```
 

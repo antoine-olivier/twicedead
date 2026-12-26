@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Clean up all v5c-* DoubleCut machines, points, disks, and networks on the Virtax cluster."""
+"""Clean up all v5c-* TwiceDead machines, points, disks, and networks on the Virtax cluster."""
 import json
 import os
 import shutil
