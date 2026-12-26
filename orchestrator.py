@@ -397,7 +397,7 @@ def main():
             for r in gen1_results:
                 rec_w = r["recovery_wrote_sectors"] or 0
                 integ = r.get("engine_integrity", r.get("sqlite_integrity"))
-                clean_fs = r.get("fsck_rc", 0) == 0
+                clean_fs = r.get("fsck_rc", -1) == 0
                 status = (
                     "GREEN"
                     if (r["witness_ok"] and integ == "ok" and clean_fs and rec_w == 0)
@@ -454,7 +454,7 @@ def main():
                     for parent_idx, parent_hash, f in futs:
                         r = f.result()
                         integ = r.get("engine_integrity", r.get("sqlite_integrity"))
-                        clean_fs = r.get("fsck_rc", 0) == 0
+                        clean_fs = r.get("fsck_rc", -1) == 0
                         r["parent_gen1_idx"] = parent_idx
                         r["idempotent"] = (
                             r["state_hash"] == parent_hash and r["witness_ok"] and integ == "ok" and clean_fs
@@ -483,9 +483,11 @@ def main():
                     dd_steps = 0
                     max_probes = 16
                     truncated = False
+                    target_fclass = target_red_g2.get("failure_class", "UNKNOWN")
+                    last_failing_probe: dict | None = None
 
                     def test_subset(sub: list[int]) -> bool:
-                        nonlocal dd_steps
+                        nonlocal dd_steps, last_failing_probe
                         dd_steps += 1
                         bc = disk_copy(tracker, p0_boot_disk, f"v5c-{tag}-ddb{dd_steps}-{run_id}")
                         tc = disk_copy(tracker, parent_rec["_pre_rec_disk"], f"v5c-{tag}-ddt{dd_steps}-{run_id}")
@@ -511,7 +513,12 @@ def main():
                         tracker.release_disk(bc)
                         tracker.release_disk(tc)
                         tracker.release_disk(sc)
-                        return bool(out["failed"])
+                        matched = bool(out["failed"]) and (
+                            target_fclass == "UNKNOWN" or out.get("failure_class") == target_fclass
+                        )
+                        if matched:
+                            last_failing_probe = out
+                        return matched
 
                     n = 2
                     while len(cur_set) >= 2:
@@ -552,12 +559,17 @@ def main():
                                 break
                             n = min(len(cur_set), n * 2)
 
+                    min_probe = last_failing_probe or target_red_g2
                     ddmin_report = {
                         "target_gen2_idx": target_red_g2["worker_idx"],
                         "parent_gen1_idx": target_red_g2["parent_gen1_idx"],
-                        "target_failure_class": target_red_g2.get("failure_class", "UNKNOWN"),
+                        "target_failure_class": target_fclass,
                         "target_integrity": target_red_g2.get("engine_integrity", target_red_g2.get("sqlite_integrity")),
                         "target_fsck_rc": target_red_g2.get("fsck_rc", -1),
+                        "minimal_failure_class": min_probe.get("failure_class", "UNKNOWN"),
+                        "minimal_integrity": min_probe.get("engine_integrity", min_probe.get("sqlite_integrity")),
+                        "minimal_fsck_rc": min_probe.get("fsck_rc", -1),
+                        "minimal_observed_rows": min_probe.get("observed_rows", 0),
                         "initial_sector_count": initial_len,
                         "minimal_sector_count": len(cur_set),
                         "minimal_sectors": cur_set,

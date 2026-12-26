@@ -27,7 +27,14 @@ ERRORS: list[str] = []
 
 
 def vx(*args: str, allow_fail: bool = False) -> tuple[int, str, str]:
-    p = subprocess.run([VX, *args], env=ENV, capture_output=True, text=True, timeout=30)
+    try:
+        p = subprocess.run([VX, *args], env=ENV, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        msg = f"vx {' '.join(args)} timed out after 30s"
+        if not allow_fail:
+            ERRORS.append(msg)
+            print(f"ERROR: {msg}", file=sys.stderr)
+        return 124, "", msg
     if p.returncode != 0 and not allow_fail:
         msg = f"vx {' '.join(args)} failed (rc={p.returncode}): {p.stderr.strip() or p.stdout.strip()}"
         ERRORS.append(msg)
@@ -35,8 +42,16 @@ def vx(*args: str, allow_fail: bool = False) -> tuple[int, str, str]:
     return p.returncode, p.stdout.strip(), p.stderr.strip()
 
 
-def items(raw: str, key: str) -> list[dict]:
-    data = json.loads(raw or "{}")
+def items(rc: int, raw: str, key: str) -> list[dict]:
+    if rc != 0:
+        return []
+    try:
+        data = json.loads(raw or "{}")
+    except json.JSONDecodeError as e:
+        msg = f"Failed to parse JSON for {key}: {e}"
+        ERRORS.append(msg)
+        print(f"ERROR: {msg}", file=sys.stderr)
+        return []
     if isinstance(data, list):
         return [x for x in data if isinstance(x, dict)]
     if isinstance(data, dict):
@@ -46,25 +61,25 @@ def items(raw: str, key: str) -> list[dict]:
     return []
 
 
-_, m_raw, _ = vx("machine", "list", "--json")
-for m in items(m_raw, "machines"):
+m_rc, m_raw, _ = vx("machine", "list", "--json")
+for m in items(m_rc, m_raw, "machines"):
     if str(m.get("name", "")).startswith("v5c-"):
         vx("machine", "stop", m["id"], allow_fail=True)
         vx("machine", "wait", m["id"], "stopped", allow_fail=True)
         vx("machine", "remove", m["id"])
 
-_, pt_raw, _ = vx("point", "list", "--json")
-for pt in items(pt_raw, "points"):
+pt_rc, pt_raw, _ = vx("point", "list", "--json")
+for pt in items(pt_rc, pt_raw, "points"):
     if str(pt.get("name", "")).startswith("v5c-"):
         vx("point", "remove", pt["id"])
 
-_, d_raw, _ = vx("disk", "list", "--json")
-for d in items(d_raw, "disks"):
+d_rc, d_raw, _ = vx("disk", "list", "--json")
+for d in items(d_rc, d_raw, "disks"):
     if str(d.get("name", "")).startswith("v5c-"):
         vx("disk", "remove", d["id"])
 
-_, n_raw, _ = vx("network", "list", "--json")
-for n in items(n_raw, "networks"):
+n_rc, n_raw, _ = vx("network", "list", "--json")
+for n in items(n_rc, n_raw, "networks"):
     if str(n.get("name", "")).startswith("v5c-"):
         vx("network", "remove", n["id"])
 

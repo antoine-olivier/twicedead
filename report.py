@@ -48,7 +48,10 @@ def summarize_engine(run: dict) -> dict:
     if dd and dd.get("target_gen2_idx") is not None:
         dd_target = next((r for r in g2 if r.get("worker_idx") == dd["target_gen2_idx"]), None)
     witness_g2 = dd_target or (corrupt_g2[0] if corrupt_g2 else (red_g2[0] if red_g2 else (g2[0] if g2 else None)))
-    parent_g1 = amber_parents[0] if amber_parents else (g1[0] if g1 else None)
+    matched_parent = None
+    if witness_g2 and witness_g2.get("parent_gen1_idx") is not None:
+        matched_parent = next((r for r in g1 if r.get("worker_idx") == witness_g2["parent_gen1_idx"]), None)
+    parent_g1 = matched_parent or (amber_parents[0] if amber_parents else (g1[0] if g1 else None))
 
     if not g2:
         verdict = "GEN-2 NOT RUN (0 PARENT)"
