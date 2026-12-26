@@ -26,17 +26,17 @@ Testing a second power cut during recovery is hard with classic tools:
 flowchart LR
   Writer["Writer Machine\nLive SQLite WAL + ext4"] -->|hard vx machine stop| Snap["Dirty Disk Snapshots\nD_snap_0 vs D_snap_1"]
   Writer -->|tx ACKs over private Network| Witness["Witness Machine O\nIsolated Ground Truth"]
-  P0["Warm-RAM Point P0\n490 ms capture"] -->|97 ms clones| Gen1["Gen-1 Crash Fanout\n10 real-kernel VMs"]
+  P0["Warm-RAM Point P0\n479 ms capture"] -->|59 ms avg clones| Gen1["Gen-1 Crash Fanout\n10 real-kernel VMs"]
   Snap -->|CoW disk hot-plug| Gen1
-  Gen1 -->|recovery write diff S1| Gen2["Gen-2 Crash-During-Recovery\n12 real-kernel VMs"]
+  Gen1 -->|recovery write diff S1| Gen2["Gen-2 Crash-During-Recovery\n6 real-kernel VMs"]
   Gen2 -->|verify idempotence| Witness
-  Gen2 -->|RED branch| Ddmin["Sequential ddmin\nMinimal atomic 512B sectors"]
+  Gen2 -->|RED branch| Ddmin["Sequential ddmin\n8 -> 1 minimal 512B sector"]
 ```
 
 ### All four Virtax primitives in action
 
 1. **Machines**: Runs unmodified Linux guests and triggers real hardware power cuts via `vx machine stop` while SQLite write-ahead logging and ext4 stay mounted and dirty.
-2. **Points**: Captures warm guest memory once into `Point P0` via `vx machine capture`, then clones isolated worker machines in ~97 milliseconds each.
+2. **Points**: Captures warm guest memory once into `Point P0` via `vx machine capture`, then clones isolated worker machines in ~59 milliseconds on average.
 3. **Disks**: Snapshots block devices via `vx disk copy` and hot-plugs copy-on-write forks into running clones via `vx machine plug`, modeling realistic 4 KiB to 512-byte atomic sector tears.
 4. **Networks**: Isolates **Witness Machine O** on a private Virtax network outside every worker disk blast radius to verify exact committed transaction durability.
 
@@ -55,12 +55,17 @@ flowchart LR
 
 ## Measured performance on Virtax 0.1.21
 
-Measured on a single-node Virtax 0.1.21 cluster running Linux 6.18.66 guests:
+Measured live on a single-node Virtax 0.1.21 cluster running Linux 6.18.66 guests, run `1798297055`:
 
-- **Warm Point P0 capture**: 490.4 milliseconds.
-- **22 real-kernel clones**: 27.78 seconds for Gen-1 + Gen-2 combined, and 40.05 seconds total wall time including setup and bisection.
-- **Clone speed**: 97.1 milliseconds average per Point clone.
-- **Hot-plug speed**: 49.3 milliseconds average in Gen-1 and 34.8 milliseconds average in Gen-2.
+| Metric | Live measurement |
+|---|---|
+| Gen-0 dirty power cut | 25 SQLite WAL commits, 115,392 B live WAL, 190 modified 512 B sectors |
+| Warm Point P0 capture | 478.9 ms |
+| Clone speed | 59.1 ms average per Point clone, 36.0 ms minimum |
+| Hot-plug speed | 41.0 ms average in Gen-1, 31.1 ms average in Gen-2 |
+| Execution wall time | 62.82 s for 16 real-kernel clones, 143.13 s total including setup and `ddmin` |
+
+Gen-2 triggered both silent data loss and `SQLITE_ERROR` corruption against Witness O. Sequential `ddmin` shrank the failing branch from 8 sectors to 1 minimal 512-byte sector, `[80]`, in 4 probes.
 
 ---
 
